@@ -143,12 +143,19 @@ if [ "$MOUNT_OK" = "1" ] && [ -f /hmos-store/images/system.img ]; then
       /bin/busybox sync
     fi
 
-    # Hand off to real HarmonyOS NEXT init (unless disabled by flag)
+    # Hand off to real HarmonyOS NEXT init as true PID 1 via switch_root when enabled
     if [ ! -f /hmos-store/compat/no_init ] && [ -x /hmos-root/system/bin/init ]; then
-      log "HANDOFF -> chroot /hmos-root /system/bin/init --second-stage"
-      /bin/busybox sync
-      /bin/busybox chroot /hmos-root /system/bin/init --second-stage >> "$LOGFILE" 2>&1
-      log "HMOS init exited with rc=$?"
+      if [ -f /hmos-store/compat/enable_pid1_switch_root ]; then
+        log "HANDOFF -> exec switch_root /hmos-root /system/bin/init --second-stage (PID 1)"
+        /bin/busybox sync
+        exec /bin/busybox switch_root /hmos-root /system/bin/init --second-stage
+        log "switch_root failed rc=$?"
+      else
+        log "HANDOFF -> chroot /hmos-root /system/bin/init --second-stage (safe mode; create /compat/enable_pid1_switch_root for PID 1)"
+        /bin/busybox sync
+        /bin/busybox chroot /hmos-root /system/bin/init --second-stage >> "$LOGFILE" 2>&1
+        log "HMOS init exited with rc=$?"
+      fi
       /bin/busybox sync
     fi
   else

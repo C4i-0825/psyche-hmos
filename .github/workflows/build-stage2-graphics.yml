@@ -81,9 +81,9 @@ jobs:
 
           [built-in options]
           c_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
-          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-Wl,-rpath,/compat/lib:/compat/lib64']
           cpp_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
-          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-Wl,-rpath,/compat/lib:/compat/lib64']
 
           [host_machine]
           system = 'linux'
@@ -112,10 +112,11 @@ jobs:
           export SHENG_UPSTREAM="$HOME/hmos-deps/source"
           export SHENG_STAGE="$HOME/hmos-deps/stage"
           mkdir -p "$HOME/sheng/work/donor-hdi-link"
-          # Link libc++.so from OpenHarmony Native SDK
-          LIBCPP="$(find "$SHENG_SDK/llvm/lib" -name 'libc++.so' | grep aarch64 | head -n 1)"
-          echo "Using libc++: $LIBCPP"
-          cp -f "$LIBCPP" "$HOME/sheng/work/donor-hdi-link/libc++.so"
+          # Build a SONAME=libc++.so stub so Display/Buffer VDI & Touch (std::__h) record DT_NEEDED: libc++.so
+          # matching HarmonyOS NEXT /system/lib64/libc++.so instead of NDK's libc++_shared.so
+          echo 'void _psyche_libcpp_stub(void) {}' | \
+            "$SHENG_SDK/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$SHENG_SDK/sysroot" \
+            -x c - -shared -fPIC -Wl,-soname,libc++.so -o "$HOME/sheng/work/donor-hdi-link/libc++.so"
           export SHENG_DONOR_LINK="$HOME/sheng/work/donor-hdi-link"
           # HarmonyOS NEXT /system/lib64/libc++.so uses std::__h while public OHOS NDK uses std::__n1;
           # allow unresolved std::__h symbols at cross-link time so runtime binds directly to /system/lib64/libc++.so
@@ -212,9 +213,17 @@ jobs:
           if [ -d "$HOME/mesa-stage/compat" ]; then
             cp -rv "$HOME/mesa-stage/compat/"* "$GITHUB_WORKSPACE/release-stage2/compat/"
           fi
+          # Bundle OpenHarmony NDK libc++_shared.so for Mesa (std::__n1) so it never clashes with system libc++.so (std::__h)
+          LIBCPP_SHARED="$(find "$HOME/ohos-sdk/linux/native/llvm/lib" -name 'libc++_shared.so' | grep aarch64 | head -n 1)"
+          cp -v "$LIBCPP_SHARED" "$GITHUB_WORKSPACE/release-stage2/compat/lib/libc++_shared.so"
+          # Include Xiaomi 12X autorun bind-mount script
+          cp -v "$GITHUB_WORKSPACE/compat/psyche-autorun.sh" "$GITHUB_WORKSPACE/release-stage2/compat/autorun.sh"
+          sed -i 's/\r$//' "$GITHUB_WORKSPACE/release-stage2/compat/autorun.sh"
+          chmod +x "$GITHUB_WORKSPACE/release-stage2/compat/autorun.sh"
           cp -rv "$HOME/sheng/runtime/compat/"* "$GITHUB_WORKSPACE/release-stage2/compat/etc/" || true
           tar -czf "$GITHUB_WORKSPACE/release-stage2/psyche-compat-graphics.tar.gz" -C "$GITHUB_WORKSPACE/release-stage2" compat
           ls -lh "$GITHUB_WORKSPACE/release-stage2/psyche-compat-graphics.tar.gz"
+          python3 "$GITHUB_WORKSPACE/tools/audit_stage2_pkg.py" "$GITHUB_WORKSPACE/release-stage2/psyche-compat-graphics.tar.gz"
 
       - name: Upload Stage 2 Graphics & Compat Artifacts
         uses: actions/upload-artifact@v4
