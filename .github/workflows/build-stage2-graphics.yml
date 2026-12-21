@@ -51,9 +51,6 @@ jobs:
           mkdir -p "$HOME/hmos-deps/source" "$HOME/hmos-deps/stage"
           git clone --depth=1 https://github.com/AnyHarmonyOSNext/anyhmos_xiaomi_sheng.git "$HOME/sheng"
           for repo in drivers_hdf_core drivers_peripheral drivers_interface hiviewdfx_hilog commonlibrary_c_utils communication_ipc; do
-            git clone --depth=1 -b OpenHarmony-5.1.0-Release \
-              "https://github.com/openharmony/${repo}.git" \
-              "$HOME/hmos-deps/source/${repo}" || \
             git clone --depth=1 \
               "https://github.com/openharmony/${repo}.git" \
               "$HOME/hmos-deps/source/${repo}"
