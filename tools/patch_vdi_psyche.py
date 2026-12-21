@@ -22,8 +22,45 @@ def patch_composer(path: Path) -> None:
                       "clientCrop = {0, 0, 1080, 2400};")
     src = src.replace("mode = {}; mode.hdisplay = 3048; mode.vdisplay = 2032; mode.vrefresh = 120;",
                       "mode = {}; mode.hdisplay = 1080; mode.vdisplay = 2400; mode.vrefresh = 120;")
+    # msm 4.19 cmd-mode DSI: drmWaitVBlank returns EINVAL until the CRTC is enabled by the
+    # first atomic commit, but render_service only commits after a vsync -> deadlock.
+    # Fall back to a CLOCK_MONOTONIC software vsync until hardware vblank becomes available.
+    old_vsync = (
+        "        if (rc) {\n"
+        "            if (++errors <= 4) Ace5Log(\"hardware vsync wait failed errno=%d\", errno);\n"
+        "            usleep(20000); continue;\n"
+        "        }\n"
+        "        errors = 0;\n"
+        "        uint64_t timestamp = uint64_t(wait.reply.tval_sec) * 1000000000ULL +\n"
+        "            uint64_t(wait.reply.tval_usec) * 1000ULL;\n"
+    )
+    new_vsync = (
+        "        uint64_t timestamp;\n"
+        "        if (rc) {\n"
+        "            if (++errors <= 4) Ace5Log(\"hardware vsync wait failed errno=%d; psyche software vsync fallback\", errno);\n"
+        "            uint64_t softPeriod;\n"
+        "            { std::lock_guard<std::mutex> state(vsyncMutex); softPeriod = vsyncPeriod ? vsyncPeriod : 16666667ULL; }\n"
+        "            static uint64_t softNext = 0;\n"
+        "            uint64_t nowNs = MonotonicNs();\n"
+        "            if (!softNext || softNext + softPeriod < nowNs) softNext = nowNs;\n"
+        "            softNext += softPeriod;\n"
+        "            timespec ts{ time_t(softNext / 1000000000ULL), long(softNext % 1000000000ULL) };\n"
+        "            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}\n"
+        "            timestamp = softNext;\n"
+        "            wait.reply.sequence = previousHardwareSequence + 1;\n"
+        "        } else {\n"
+        "            errors = 0;\n"
+        "            timestamp = uint64_t(wait.reply.tval_sec) * 1000000000ULL +\n"
+        "                uint64_t(wait.reply.tval_usec) * 1000ULL;\n"
+        "        }\n"
+    )
+    assert old_vsync in src, "composer_vdi.cpp VsyncLoop block not found!"
+    src = src.replace(old_vsync, new_vsync, 1)
+    if "#include <time.h>" not in src:
+        src = "#include <time.h>\n" + src
+
     path.write_text(src, encoding="utf-8")
-    print(f"Patched {path} for Xiaomi 12X 1080x2400 OK")
+    print(f"Patched {path} for Xiaomi 12X 1080x2400 + software vsync fallback OK")
 
 
 ION_HELPER = r'''
