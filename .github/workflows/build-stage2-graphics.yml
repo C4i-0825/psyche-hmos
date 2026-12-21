@@ -136,7 +136,7 @@ jobs:
             --prefix=/compat \
             -Dbuildtype=release \
             -Dplatforms=ohos \
-            -Dgallium-drivers=zink,swrast \
+            -Dgallium-drivers=zink \
             -Dvulkan-drivers=freedreno \
             -Dfreedreno-kmds=kgsl \
             -Degl=enabled \
