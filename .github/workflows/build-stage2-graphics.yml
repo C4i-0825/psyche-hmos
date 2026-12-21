@@ -81,9 +81,9 @@ jobs:
 
           [built-in options]
           c_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
-          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-Wl,--unresolved-symbols=ignore-all']
+          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
           cpp_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
-          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-Wl,--unresolved-symbols=ignore-all']
+          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
 
           [host_machine]
           system = 'linux'
