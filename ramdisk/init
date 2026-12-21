@@ -1,71 +1,28 @@
 #!/bin/busybox sh
 # Stage 0 early-bringup PID1 for Xiaomi 12X (psyche)
-# Inspired by PaeoniaOS/core/early-bringup:
-#   1) Mounts sda37 (label=hmos) and persists boot + hardware probe logs to /hmos/logs/
-#   2) Exposes a USB CDC-ACM serial console (/dev/ttyGS0) over a600000.dwc3
+# 1) Populates /dev via mdev, finds & mounts sda37 (label=hmos)
+# 2) Tests EROFS loop-mount of /hmos/images/system.img
+# 3) Persists full probe + dmesg to /hmos/logs/stage0-boot.log
+# 4) Exposes standard Linux CDC-ACM serial console (0525:a4a7 -> Windows COMx)
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-/bin/busybox mkdir -p /proc /sys /dev /tmp /run /hmos /sys/kernel/config
+/bin/busybox mkdir -p /proc /sys /dev /tmp /run /hmos /mnt/system /sys/kernel/config
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
-/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 /bin/busybox mkdir -p /dev/pts /dev/shm
 /bin/busybox mount -t devpts devpts /dev/pts
 /bin/busybox mount -t configfs none /sys/kernel/config 2>/dev/null || true
 
-# Wait up to 8s for UFS sda37 to appear
-HMOS_DEV=""
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-  if [ -b /dev/block/sda37 ]; then
-    HMOS_DEV=/dev/block/sda37
-    break
-  elif [ -b /dev/sda37 ]; then
-    HMOS_DEV=/dev/sda37
-    break
-  fi
-  /bin/busybox usleep 500000
-done
-
-LOGFILE=/tmp/stage0-boot.log
-if [ -n "$HMOS_DEV" ]; then
-  if /bin/busybox mount -t ext4 -o rw,noatime "$HMOS_DEV" /hmos 2>/dev/null; then
-    /bin/busybox mkdir -p /hmos/logs /hmos/images /hmos/data /hmos/compat
-    LOGFILE=/hmos/logs/stage0-boot.log
-  fi
-fi
-
-{
-  echo "=========================================="
-  echo "psyche-hmos Stage 0 Early Bring-up Log"
-  echo "=========================================="
-  echo "Kernel: $(/bin/busybox uname -a)"
-  echo "Cmdline: $(/bin/busybox cat /proc/cmdline)"
-  echo "HMOS_DEV: ${HMOS_DEV:-NOT_FOUND}"
-  echo "--- Block devices ---"
-  /bin/busybox ls -la /dev/sda* /dev/block/sda* 2>&1 || true
-  echo "--- Graphics & GPU ---"
-  /bin/busybox ls -la /dev/dri /dev/kgsl-3d0 /dev/graphics 2>&1 || true
-  echo "--- Input devices ---"
-  /bin/busybox cat /proc/bus/input/devices 2>&1 || true
-  echo "--- Binder & EROFS ---"
-  /bin/busybox grep -E 'erofs|ext4|overlay|binder' /proc/filesystems 2>&1 || true
-  /bin/busybox ls -la /dev/*binder* 2>&1 || true
-  echo "--- USB UDC ---"
-  /bin/busybox ls -la /sys/class/udc 2>&1 || true
-  echo "--- /hmos/images ---"
-  /bin/busybox ls -lh /hmos/images 2>&1 || true
-  echo "--- dmesg (tail 120) ---"
-  /bin/busybox dmesg | /bin/busybox tail -n 120
-} > "$LOGFILE" 2>&1
-/bin/busybox sync
-
-# Bring up ConfigFS USB CDC-ACM console on a600000.dwc3
+# Bring up USB CDC-ACM early with standard Linux Gadget Serial VID/PID (0525:a4a7)
+# so Windows natively binds usbser.sys and creates a COM port immediately
 GADGET=/sys/kernel/config/usb_gadget/g1
 if [ -d /sys/kernel/config/usb_gadget ]; then
   /bin/busybox mkdir -p "$GADGET"
-  echo 0x18d1 > "$GADGET/idVendor"
-  echo 0x4ee7 > "$GADGET/idProduct"
+  echo 0x0525 > "$GADGET/idVendor"
+  echo 0xa4a7 > "$GADGET/idProduct"
+  echo 0x02 > "$GADGET/bDeviceClass"
   /bin/busybox mkdir -p "$GADGET/strings/0x409"
   echo "psyche-hmos-stage0" > "$GADGET/strings/0x409/serialnumber"
   echo "Xiaomi" > "$GADGET/strings/0x409/manufacturer"
@@ -77,12 +34,80 @@ if [ -d /sys/kernel/config/usb_gadget ]; then
   UDC="$(/bin/busybox ls /sys/class/udc 2>/dev/null | /bin/busybox head -n 1)"
   if [ -n "$UDC" ]; then
     echo "$UDC" > "$GADGET/UDC" 2>/dev/null || true
-    echo "USB CDC-ACM bound to UDC=$UDC" >> "$LOGFILE"
-    /bin/busybox sync
   fi
 fi
 
-# Spawn interactive shell on /dev/ttyGS0 if available, otherwise keep alive
+# Wait up to 10s for UFS sda37 to appear, refreshing /dev with mdev
+HMOS_DEV=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  /bin/busybox mdev -s 2>/dev/null || true
+  for cand in /dev/sda37 /dev/block/sda37 /dev/block/by-name/hmos; do
+    if [ -b "$cand" ]; then
+      HMOS_DEV="$cand"
+      break
+    fi
+  done
+  [ -n "$HMOS_DEV" ] && break
+  /bin/busybox usleep 500000
+done
+
+# Fallback: mknod from /sys/class/block/sda37/dev if devtmpfs/mdev missed it
+if [ -z "$HMOS_DEV" ] && [ -r /sys/class/block/sda37/dev ]; then
+  MAJMIN="$(/bin/busybox cat /sys/class/block/sda37/dev)"
+  MAJ="${MAJMIN%%:*}"
+  MIN="${MAJMIN##*:}"
+  /bin/busybox mknod /dev/sda37 b "$MAJ" "$MIN" 2>/dev/null || true
+  [ -b /dev/sda37 ] && HMOS_DEV=/dev/sda37
+fi
+
+LOGFILE=/tmp/stage0-boot.log
+MOUNT_OK=0
+if [ -n "$HMOS_DEV" ]; then
+  if /bin/busybox mount -t ext4 -o rw,noatime "$HMOS_DEV" /hmos 2>/dev/null; then
+    /bin/busybox mkdir -p /hmos/logs /hmos/images /hmos/data /hmos/compat
+    LOGFILE=/hmos/logs/stage0-boot.log
+    MOUNT_OK=1
+  fi
+fi
+
+# Test EROFS loop mount of HarmonyOS NEXT system.img
+EROFS_TEST="SKIPPED"
+if [ "$MOUNT_OK" = "1" ] && [ -f /hmos/images/system.img ]; then
+  if /bin/busybox mount -t erofs -o ro,loop /hmos/images/system.img /mnt/system 2>/tmp/erofs.err; then
+    EROFS_TEST="OK ($(/bin/busybox ls /mnt/system | /bin/busybox tr '\n' ' '))"
+    /bin/busybox umount /mnt/system 2>/dev/null || true
+  else
+    EROFS_TEST="FAILED ($(/bin/busybox cat /tmp/erofs.err))"
+  fi
+fi
+
+{
+  echo "=========================================="
+  echo "psyche-hmos Stage 0 Early Bring-up Log"
+  echo "=========================================="
+  echo "Kernel: $(/bin/busybox uname -a)"
+  echo "Cmdline: $(/bin/busybox cat /proc/cmdline)"
+  echo "HMOS_DEV: ${HMOS_DEV:-NOT_FOUND} (MOUNT_OK=$MOUNT_OK)"
+  echo "EROFS_TEST: $EROFS_TEST"
+  echo "--- /proc/partitions (tail 30) ---"
+  /bin/busybox tail -n 30 /proc/partitions 2>&1 || true
+  echo "--- Graphics & GPU ---"
+  /bin/busybox ls -la /dev/dri /dev/kgsl-3d0 /dev/graphics 2>&1 || true
+  echo "--- Input devices ---"
+  /bin/busybox grep -E 'Name=|Handlers=' /proc/bus/input/devices 2>&1 || true
+  echo "--- Filesystems & Binder ---"
+  /bin/busybox grep -E 'erofs|ext4|overlay|binder' /proc/filesystems 2>&1 || true
+  /bin/busybox ls -la /dev/*binder* 2>&1 || true
+  echo "--- USB UDC & ttyGS ---"
+  /bin/busybox ls -la /sys/class/udc /dev/ttyGS* 2>&1 || true
+  echo "--- /hmos/images ---"
+  /bin/busybox ls -lh /hmos/images 2>&1 || true
+  echo "--- dmesg (tail 80) ---"
+  /bin/busybox dmesg | /bin/busybox tail -n 80
+} > "$LOGFILE" 2>&1
+/bin/busybox sync
+
+# Spawn interactive shell on /dev/ttyGS0
 while true; do
   if [ -c /dev/ttyGS0 ]; then
     /bin/busybox setsid /bin/busybox cttyhack /bin/busybox sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
