@@ -54,6 +54,10 @@ jobs:
             https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git \
             "$GITHUB_WORKSPACE/kernel-src"
 
+      - name: Apply native HarmonyOS NEXT IPC patches (access_token_id + binder tokens)
+        run: |
+          python3 kernel/patches/apply_hmos_ipc_419.py "$GITHUB_WORKSPACE/kernel-src"
+
       - name: Configure psyche 4.19 kernel + HMOS Stage 0 fragment
         working-directory: ${{ github.workspace }}/kernel-src
         run: |
@@ -93,6 +97,10 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_SLOPPINESS="file_macro,time_macros,include_file_mtime,include_file_ctime"
+          export KBUILD_BUILD_TIMESTAMP="Thu Jan 1 00:00:00 UTC 2026"
+          export KBUILD_BUILD_USER="psyche"
+          export KBUILD_BUILD_HOST="hmos"
           ccache -M 4G
 
           make -j"$(nproc)" O=out \

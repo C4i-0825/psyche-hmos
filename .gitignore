@@ -1,5 +1,8 @@
 local-backup/
+vendor-ref/
 work/
 release/
 *.img
+__pycache__/
+*.pyc
 !device/boot_a_hdr.bin

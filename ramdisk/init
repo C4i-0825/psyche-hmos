@@ -1,13 +1,14 @@
 #!/bin/busybox sh
-# Stage 0 early-bringup PID1 for Xiaomi 12X (psyche)
-# 1) Populates /dev via mdev, finds & mounts sda37 (label=hmos)
-# 2) Tests EROFS loop-mount of /hmos/images/system.img
-# 3) Persists full probe + dmesg to /hmos/logs/stage0-boot.log
-# 4) Exposes standard Linux CDC-ACM serial console (0525:a4a7 -> Windows COMx)
+# Stage 1 HarmonyOS NEXT Boot PID1 for Xiaomi 12X (psyche)
+# 1) Mounts 64 GiB sda37 (hmos) + loop-mounts all 5 CMM-AL00 EROFS images
+# 2) Assembles /hmos-root OverlayFS + /data + /compat + /dev (with /dev/access_token_id & /dev/binder)
+# 3) Starts USB CDC-ACM (0525:a4a7) background rescue shell + logs to /hmos-store/logs/hmos-boot.log
+# 4) Hands off to real HarmonyOS NEXT /system/bin/init inside /hmos-root!
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-/bin/busybox mkdir -p /proc /sys /dev /tmp /run /hmos /mnt/system /sys/kernel/config
+/bin/busybox mkdir -p /proc /sys /dev /tmp /run /hmos-store /hmos-ram /hmos-root /sys/kernel/config
+/bin/busybox mkdir -p /hmos-lower/system /hmos-lower/sys_prod /hmos-lower/vendor /hmos-lower/preload /hmos-lower/cust
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
@@ -15,29 +16,7 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 /bin/busybox mount -t devpts devpts /dev/pts
 /bin/busybox mount -t configfs none /sys/kernel/config 2>/dev/null || true
 
-# Bring up USB CDC-ACM early with standard Linux Gadget Serial VID/PID (0525:a4a7)
-# so Windows natively binds usbser.sys and creates a COM port immediately
-GADGET=/sys/kernel/config/usb_gadget/g1
-if [ -d /sys/kernel/config/usb_gadget ]; then
-  /bin/busybox mkdir -p "$GADGET"
-  echo 0x0525 > "$GADGET/idVendor"
-  echo 0xa4a7 > "$GADGET/idProduct"
-  echo 0x02 > "$GADGET/bDeviceClass"
-  /bin/busybox mkdir -p "$GADGET/strings/0x409"
-  echo "psyche-hmos-stage0" > "$GADGET/strings/0x409/serialnumber"
-  echo "Xiaomi" > "$GADGET/strings/0x409/manufacturer"
-  echo "psyche-hmos CDC-ACM" > "$GADGET/strings/0x409/product"
-  /bin/busybox mkdir -p "$GADGET/configs/c.1/strings/0x409"
-  echo "acm" > "$GADGET/configs/c.1/strings/0x409/configuration"
-  /bin/busybox mkdir -p "$GADGET/functions/acm.gs0"
-  /bin/busybox ln -s "$GADGET/functions/acm.gs0" "$GADGET/configs/c.1/" 2>/dev/null || true
-  UDC="$(/bin/busybox ls /sys/class/udc 2>/dev/null | /bin/busybox head -n 1)"
-  if [ -n "$UDC" ]; then
-    echo "$UDC" > "$GADGET/UDC" 2>/dev/null || true
-  fi
-fi
-
-# Wait up to 10s for UFS sda37 to appear, refreshing /dev with mdev
+# 1) Wait up to 10s for UFS sda37
 HMOS_DEV=""
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   /bin/busybox mdev -s 2>/dev/null || true
@@ -51,66 +30,125 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   /bin/busybox usleep 500000
 done
 
-# Fallback: mknod from /sys/class/block/sda37/dev if devtmpfs/mdev missed it
 if [ -z "$HMOS_DEV" ] && [ -r /sys/class/block/sda37/dev ]; then
   MAJMIN="$(/bin/busybox cat /sys/class/block/sda37/dev)"
-  MAJ="${MAJMIN%%:*}"
-  MIN="${MAJMIN##*:}"
-  /bin/busybox mknod /dev/sda37 b "$MAJ" "$MIN" 2>/dev/null || true
+  /bin/busybox mknod /dev/sda37 b "${MAJMIN%%:*}" "${MAJMIN##*:}" 2>/dev/null || true
   [ -b /dev/sda37 ] && HMOS_DEV=/dev/sda37
 fi
 
-LOGFILE=/tmp/stage0-boot.log
+# 2) Wait for USB UDC and bring up CDC-ACM (0525:a4a7) rescue console
+UDC=""
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  UDC="$(/bin/busybox ls /sys/class/udc 2>/dev/null | /bin/busybox head -n 1)"
+  [ -n "$UDC" ] && break
+  /bin/busybox usleep 500000
+done
+
+GADGET=/sys/kernel/config/usb_gadget/g1
+if [ -d /sys/kernel/config/usb_gadget ] && [ -n "$UDC" ]; then
+  /bin/busybox mkdir -p "$GADGET"
+  echo 0x0525 > "$GADGET/idVendor"
+  echo 0xa4a7 > "$GADGET/idProduct"
+  echo 0x02 > "$GADGET/bDeviceClass"
+  /bin/busybox mkdir -p "$GADGET/strings/0x409"
+  echo "psyche-hmos" > "$GADGET/strings/0x409/serialnumber"
+  echo "Xiaomi" > "$GADGET/strings/0x409/manufacturer"
+  echo "psyche-hmos CDC-ACM" > "$GADGET/strings/0x409/product"
+  /bin/busybox mkdir -p "$GADGET/configs/c.1/strings/0x409"
+  echo "acm" > "$GADGET/configs/c.1/strings/0x409/configuration"
+  /bin/busybox mkdir -p "$GADGET/functions/acm.gs0"
+  /bin/busybox ln -s "$GADGET/functions/acm.gs0" "$GADGET/configs/c.1/" 2>/dev/null || true
+  echo "$UDC" > "$GADGET/UDC" 2>/dev/null || true
+  /bin/busybox mdev -s 2>/dev/null || true
+fi
+
+# Spawn background rescue shell on /dev/ttyGS0 so we always have live access
+(
+  while true; do
+    if [ -c /dev/ttyGS0 ]; then
+      /bin/busybox setsid /bin/busybox cttyhack /bin/busybox sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    fi
+    /bin/busybox sleep 2
+  done
+) &
+
+LOGFILE=/tmp/hmos-boot.log
 MOUNT_OK=0
 if [ -n "$HMOS_DEV" ]; then
-  if /bin/busybox mount -t ext4 -o rw,noatime "$HMOS_DEV" /hmos 2>/dev/null; then
-    /bin/busybox mkdir -p /hmos/logs /hmos/images /hmos/data /hmos/compat
-    LOGFILE=/hmos/logs/stage0-boot.log
+  if /bin/busybox mount -t ext4 -o rw,noatime "$HMOS_DEV" /hmos-store 2>/dev/null; then
+    /bin/busybox mkdir -p /hmos-store/logs /hmos-store/images /hmos-store/data /hmos-store/compat
+    LOGFILE=/hmos-store/logs/hmos-boot.log
     MOUNT_OK=1
   fi
 fi
 
-# Test EROFS loop mount of HarmonyOS NEXT system.img
-EROFS_TEST="SKIPPED"
-if [ "$MOUNT_OK" = "1" ] && [ -f /hmos/images/system.img ]; then
-  if /bin/busybox mount -t erofs -o ro,loop /hmos/images/system.img /mnt/system 2>/tmp/erofs.err; then
-    EROFS_TEST="OK ($(/bin/busybox ls /mnt/system | /bin/busybox tr '\n' ' '))"
-    /bin/busybox umount /mnt/system 2>/dev/null || true
+log() {
+  echo "[psyche-hmos] $*" >> "$LOGFILE"
+  echo "[psyche-hmos] $*" > /dev/kmsg 2>/dev/null || true
+}
+
+: > "$LOGFILE"
+log "Kernel: $(/bin/busybox uname -a)"
+log "HMOS_DEV=${HMOS_DEV:-NONE} MOUNT_OK=$MOUNT_OK UDC=${UDC:-NONE}"
+log "IPC nodes: $(/bin/busybox ls -la /dev/access_token_id /dev/binder /dev/hwbinder 2>&1 | /bin/busybox tr '\n' ' ')"
+log "GPU/DRM nodes: $(/bin/busybox ls -la /dev/dri /dev/kgsl-3d0 2>&1 | /bin/busybox tr '\n' ' ')"
+/bin/busybox sync
+
+# 3) Loop-mount CMM-AL00 EROFS images & assemble /hmos-root
+if [ "$MOUNT_OK" = "1" ] && [ -f /hmos-store/images/system.img ]; then
+  /bin/busybox mount -t erofs -o ro,loop /hmos-store/images/system.img /hmos-lower/system 2>>"$LOGFILE" && log "Mounted system.img OK" || log "FAILED system.img"
+  [ -f /hmos-store/images/sys_prod.img ] && /bin/busybox mount -t erofs -o ro,loop /hmos-store/images/sys_prod.img /hmos-lower/sys_prod 2>>"$LOGFILE" && log "Mounted sys_prod.img OK"
+  [ -f /hmos-store/images/vendor.img ] && /bin/busybox mount -t erofs -o ro,loop /hmos-store/images/vendor.img /hmos-lower/vendor 2>>"$LOGFILE" && log "Mounted vendor.img OK"
+  [ -f /hmos-store/images/preload.img ] && /bin/busybox mount -t erofs -o ro,loop /hmos-store/images/preload.img /hmos-lower/preload 2>>"$LOGFILE" && log "Mounted preload.img OK"
+  [ -f /hmos-store/images/cust.img ] && /bin/busybox mount -t erofs -o ro,loop /hmos-store/images/cust.img /hmos-lower/cust 2>>"$LOGFILE" && log "Mounted cust.img OK"
+
+  # Build OverlayFS root
+  /bin/busybox mount -t tmpfs -o mode=0755,size=2048m tmpfs /hmos-ram 2>>"$LOGFILE"
+  /bin/busybox mkdir -p /hmos-ram/root-upper /hmos-ram/root-work
+  if /bin/busybox mount -t overlay overlay -o lowerdir=/hmos-lower/system,upperdir=/hmos-ram/root-upper,workdir=/hmos-ram/root-work /hmos-root 2>>"$LOGFILE"; then
+    log "OverlayFS /hmos-root mounted OK"
+    for sub in sys_prod vendor preload cust; do
+      /bin/busybox mkdir -p "/hmos-root/$sub"
+      /bin/busybox mount --bind "/hmos-lower/$sub" "/hmos-root/$sub" 2>>"$LOGFILE" || true
+    done
+    /bin/busybox mkdir -p /hmos-root/data /hmos-root/compat /hmos-root/proc /hmos-root/sys /hmos-root/dev /hmos-root/mnt /hmos-root/storage /hmos-root/metadata /hmos-root/log
+    /bin/busybox mount --bind /hmos-store/data /hmos-root/data 2>>"$LOGFILE"
+    /bin/busybox mount --bind /hmos-store/compat /hmos-root/compat 2>>"$LOGFILE"
+    /bin/busybox mount --bind /proc /hmos-root/proc
+    /bin/busybox mount --bind /sys /hmos-root/sys
+    /bin/busybox mount --bind /dev /hmos-root/dev
+    /bin/busybox mount -t tmpfs -o mode=0755,size=64m tmpfs /hmos-root/mnt
+    /bin/busybox mount -t tmpfs -o mode=0755,size=64m tmpfs /hmos-root/storage
+    /bin/busybox mount -t tmpfs -o mode=0755,size=16m tmpfs /hmos-root/metadata
+    /bin/busybox mount -t tmpfs -o mode=0755,size=64m tmpfs /hmos-root/log
+
+    # Log HarmonyOS init binary and ld-musl presence
+    log "HMOS init check: $(/bin/busybox ls -la /hmos-root/system/bin/init /hmos-root/system/lib/ld-musl-aarch64.so.1 /hmos-root/init 2>&1 | /bin/busybox tr '\n' ' ')"
+    /bin/busybox sync
+
+    # If /hmos-store/compat/autorun.sh exists, execute it before init handoff
+    if [ -x /hmos-store/compat/autorun.sh ]; then
+      log "Running /hmos-store/compat/autorun.sh"
+      /hmos-store/compat/autorun.sh >> "$LOGFILE" 2>&1 || true
+      /bin/busybox sync
+    fi
+
+    # Hand off to real HarmonyOS NEXT init (unless disabled by flag)
+    if [ ! -f /hmos-store/compat/no_init ] && [ -x /hmos-root/system/bin/init ]; then
+      log "HANDOFF -> chroot /hmos-root /system/bin/init --second-stage"
+      /bin/busybox sync
+      /bin/busybox chroot /hmos-root /system/bin/init --second-stage >> "$LOGFILE" 2>&1
+      log "HMOS init exited with rc=$?"
+      /bin/busybox sync
+    fi
   else
-    EROFS_TEST="FAILED ($(/bin/busybox cat /tmp/erofs.err))"
+    log "FAILED OverlayFS /hmos-root"
   fi
 fi
 
-{
-  echo "=========================================="
-  echo "psyche-hmos Stage 0 Early Bring-up Log"
-  echo "=========================================="
-  echo "Kernel: $(/bin/busybox uname -a)"
-  echo "Cmdline: $(/bin/busybox cat /proc/cmdline)"
-  echo "HMOS_DEV: ${HMOS_DEV:-NOT_FOUND} (MOUNT_OK=$MOUNT_OK)"
-  echo "EROFS_TEST: $EROFS_TEST"
-  echo "--- /proc/partitions (tail 30) ---"
-  /bin/busybox tail -n 30 /proc/partitions 2>&1 || true
-  echo "--- Graphics & GPU ---"
-  /bin/busybox ls -la /dev/dri /dev/kgsl-3d0 /dev/graphics 2>&1 || true
-  echo "--- Input devices ---"
-  /bin/busybox grep -E 'Name=|Handlers=' /proc/bus/input/devices 2>&1 || true
-  echo "--- Filesystems & Binder ---"
-  /bin/busybox grep -E 'erofs|ext4|overlay|binder' /proc/filesystems 2>&1 || true
-  /bin/busybox ls -la /dev/*binder* 2>&1 || true
-  echo "--- USB UDC & ttyGS ---"
-  /bin/busybox ls -la /sys/class/udc /dev/ttyGS* 2>&1 || true
-  echo "--- /hmos/images ---"
-  /bin/busybox ls -lh /hmos/images 2>&1 || true
-  echo "--- dmesg (tail 80) ---"
-  /bin/busybox dmesg | /bin/busybox tail -n 80
-} > "$LOGFILE" 2>&1
+# Never exit PID1 (exiting PID1 triggers kernel panic -> reboot to Android)
+log "Entering PID1 hold loop (USB CDC-ACM shell active on ttyGS0)"
 /bin/busybox sync
-
-# Spawn interactive shell on /dev/ttyGS0
 while true; do
-  if [ -c /dev/ttyGS0 ]; then
-    /bin/busybox setsid /bin/busybox cttyhack /bin/busybox sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
-  fi
-  /bin/busybox sleep 2
+  /bin/busybox sleep 5
 done
