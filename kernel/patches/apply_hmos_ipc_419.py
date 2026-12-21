@@ -81,9 +81,8 @@ def main():
     binder_c = os.path.join(kdir, "drivers", "android", "binder.c")
     text = open(binder_c, "r", encoding="utf-8").read()
 
-    # Check if binder_internal.h exists separately or inline in binder.c (4.19 has structs in binder.c)
-    binder_h = os.path.join(kdir, "drivers", "android", "binder_internal.h")
-    struct_file = binder_h if os.path.exists(binder_h) else binder_c
+    # In Linux 4.19, struct binder_thread and struct binder_transaction live directly in binder.c
+    struct_file = binder_c
 
     hmos_defs = (
         "\n/* HarmonyOS NEXT Binder AccessToken extensions */\n"
