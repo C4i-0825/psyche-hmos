@@ -1,0 +1,5 @@
+local-backup/
+work/
+release/
+*.img
+!device/boot_a_hdr.bin
