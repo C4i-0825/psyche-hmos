@@ -1,0 +1,178 @@
+name: Stage 2 - Build Mesa Turnip (Adreno 650) + Display & Touch Compat
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-stage2-graphics.yml'
+      - 'compat/**'
+
+jobs:
+  build-graphics-compat:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout psyche-hmos
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison build-essential curl flex git libelf-dev meson ninja-build \
+            pkg-config python3 python3-mako python3-pip unzip xz-utils \
+            glslang-tools spirv-tools byacc zlib1g-dev
+          pip3 install --no-cache-dir mako meson ninja
+
+      - name: Download OpenHarmony 5.1.0 Public Native SDK
+        run: |
+          mkdir -p "$HOME/ohos-sdk"
+          curl -fSL "https://repo.huaweicloud.com/openharmony/os/5.1.0-Release/ohos-sdk-windows_linux-public.tar.gz" \
+            -o "$HOME/ohos-sdk.tar.gz"
+          tar -xzf "$HOME/ohos-sdk.tar.gz" -C "$HOME/ohos-sdk" --wildcards 'linux/native-linux-*.zip'
+          rm -f "$HOME/ohos-sdk.tar.gz"
+          unzip -q "$HOME/ohos-sdk/linux/native-linux-"*.zip -d "$HOME/ohos-sdk/linux"
+          rm -f "$HOME/ohos-sdk/linux/native-linux-"*.zip
+          ls -la "$HOME/ohos-sdk/linux/native"
+          "$HOME/ohos-sdk/linux/native/llvm/bin/clang" --version
+
+      - name: Clone AnyHarmonyOSNext compat sources & OpenHarmony headers
+        run: |
+          mkdir -p "$HOME/hmos-deps/source" "$HOME/hmos-deps/stage"
+          git clone --depth=1 https://github.com/AnyHarmonyOSNext/anyhmos_xiaomi_sheng.git "$HOME/sheng"
+          for repo in drivers_hdf_core drivers_peripheral drivers_interface hiviewdfx_hilog commonlibrary_c_utils communication_ipc; do
+            git clone --depth=1 -b OpenHarmony-5.1.0-Release \
+              "https://github.com/openharmony/${repo}.git" \
+              "$HOME/hmos-deps/source/${repo}" || \
+            git clone --depth=1 \
+              "https://github.com/openharmony/${repo}.git" \
+              "$HOME/hmos-deps/source/${repo}"
+          done
+
+      - name: Build static libdrm.a for aarch64-linux-ohos
+        run: |
+          SDK="$HOME/ohos-sdk/linux/native"
+          STAGE="$HOME/hmos-deps/stage"
+          git clone --depth=1 -b libdrm-2.4.122 https://gitlab.freedesktop.org/mesa/drm.git "$HOME/drm"
+
+          cat > "$HOME/ohos-aarch64-cross.ini" <<EOF
+          [binaries]
+          c = '$SDK/llvm/bin/clang'
+          cpp = '$SDK/llvm/bin/clang++'
+          ar = '$SDK/llvm/bin/llvm-ar'
+          strip = '$SDK/llvm/bin/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [built-in options]
+          c_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
+          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+          cpp_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
+          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+          meson setup "$HOME/drm/build" "$HOME/drm" \
+            --cross-file "$HOME/ohos-aarch64-cross.ini" \
+            --prefix="$STAGE" \
+            --default-library=static \
+            -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled \
+            -Dvmwgfx=disabled -Domap=disabled -Dexynos=disabled -Dfreedreno=enabled \
+            -Dtegra=disabled -Dvc4=disabled -Detnaviv=disabled \
+            -Dcairo-tests=disabled -Dman-pages=disabled -Dvalgrind=disabled \
+            -Dfreedreno-kgsl=true -Dinstall-test-programs=false -Dtests=false -Dudev=false
+          ninja -C "$HOME/drm/build" install
+          ls -lh "$STAGE/lib/libdrm.a"
+
+      - name: Build Display VDI, Buffer VDI, Display Wake & Touch Bridge
+        working-directory: ${{ env.HOME }}/sheng
+        run: |
+          export SHENG_SDK="$HOME/ohos-sdk/linux/native"
+          export SHENG_DEPS="$HOME/hmos-deps"
+          export SHENG_UPSTREAM="$HOME/hmos-deps/source"
+          export SHENG_STAGE="$HOME/hmos-deps/stage"
+          mkdir -p "$HOME/sheng/work/donor-hdi-link"
+          # Link libc++.so from OpenHarmony Native SDK
+          LIBCPP="$(find "$SHENG_SDK/llvm/lib" -name 'libc++.so' | grep aarch64 | head -n 1)"
+          echo "Using libc++: $LIBCPP"
+          cp -f "$LIBCPP" "$HOME/sheng/work/donor-hdi-link/libc++.so"
+          export SHENG_DONOR_LINK="$HOME/sheng/work/donor-hdi-link"
+
+          python3 tools/build_current.py composer allocator display-wake display-mode touch touch-launcher
+          ls -lh work/current-build/
+
+      - name: Build Mesa 3D Turnip (Adreno 650 KGSL) + Zink for HarmonyOS NEXT
+        run: |
+          SDK="$HOME/ohos-sdk/linux/native"
+          STAGE="$HOME/hmos-deps/stage"
+          git clone https://github.com/openharmony/third_party_mesa3d.git "$HOME/mesa3d"
+          cd "$HOME/mesa3d"
+          git checkout ea74a6339917390657db153cb9792f9ccac9f5ae
+          git apply --stat "$HOME/sheng/external/patches/source--mesa3d.patch"
+          git apply "$HOME/sheng/external/patches/source--mesa3d.patch"
+          cp -rv "$HOME/sheng/external/overlays/source--mesa3d/"* "$HOME/mesa3d/"
+
+          PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig:$STAGE/share/pkgconfig" \
+          meson setup "$HOME/mesa3d/build" "$HOME/mesa3d" \
+            --cross-file "$HOME/ohos-aarch64-cross.ini" \
+            --prefix=/compat \
+            -Dbuildtype=release \
+            -Dplatforms=ohos \
+            -Dgallium-drivers=zink,swrast \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=enabled \
+            -Dgles1=disabled \
+            -Dgles2=enabled \
+            -Dglx=disabled \
+            -Dllvm=disabled \
+            -Dshared-glapi=enabled \
+            -Dzstd=disabled \
+            -Dxmlconfig=disabled \
+            -Dglvnd=false \
+            -Dandroid-libbacktrace=disabled \
+            -Dshader-cache=enabled || true
+
+          if [ -d "$HOME/mesa3d/build" ] && [ -f "$HOME/mesa3d/build/build.ninja" ]; then
+            ninja -C "$HOME/mesa3d/build" -j"$(nproc)"
+            DESTDIR="$HOME/mesa-stage" ninja -C "$HOME/mesa3d/build" install
+            find "$HOME/mesa-stage" -type f -ls
+          else
+            echo "Mesa configure needs platform option check — inspecting meson_options.txt:"
+            grep -E "platforms|freedreno|vulkan|ohos" "$HOME/mesa3d/meson_options.txt" | head -n 40
+            exit 1
+          fi
+
+      - name: Package psyche-compat-graphics.tar.gz
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/release-stage2/compat/lib64" \
+                   "$GITHUB_WORKSPACE/release-stage2/compat/bin" \
+                   "$GITHUB_WORKSPACE/release-stage2/compat/etc/vulkan/icd.d"
+          cp -v "$HOME/sheng/work/current-build/"*.so "$GITHUB_WORKSPACE/release-stage2/compat/lib64/" || true
+          for b in native_display_wake native_refresh_rate sheng_thp_bridge native_thp_launcher; do
+            [ -f "$HOME/sheng/work/current-build/$b" ] && cp -v "$HOME/sheng/work/current-build/$b" "$GITHUB_WORKSPACE/release-stage2/compat/bin/"
+          done
+          if [ -d "$HOME/mesa-stage/compat" ]; then
+            cp -rv "$HOME/mesa-stage/compat/"* "$GITHUB_WORKSPACE/release-stage2/compat/"
+          fi
+          cp -rv "$HOME/sheng/runtime/compat/"* "$GITHUB_WORKSPACE/release-stage2/compat/etc/" || true
+          tar -czf "$GITHUB_WORKSPACE/release-stage2/psyche-compat-graphics.tar.gz" -C "$GITHUB_WORKSPACE/release-stage2" compat
+          ls -lh "$GITHUB_WORKSPACE/release-stage2/psyche-compat-graphics.tar.gz"
+
+      - name: Upload Stage 2 Graphics & Compat Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: psyche-hmos-stage2-graphics
+          path: release-stage2/psyche-compat-graphics.tar.gz
+          retention-days: 14
