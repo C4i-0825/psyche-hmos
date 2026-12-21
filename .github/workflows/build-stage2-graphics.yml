@@ -143,13 +143,17 @@ jobs:
           echo 'shared_glapi_lib = libglapi' >> "$HOME/mesa3d/src/mapi/shared-glapi/meson.build"
 
           # Provide pkg-config files for OpenHarmony libhilog & libsurface (audited from src/util/meson.build & src/egl/meson.build)
-          mkdir -p "$STAGE/lib/pkgconfig"
+          mkdir -p "$STAGE/lib/pkgconfig" "$STAGE/lib"
+          # Build tiny SONAME=libhilog.so link stub exporting HiLogPrint (matches CMM-AL00 /system/lib64/chipset-pub-sdk/libhilog.so)
+          echo 'int HiLogPrint(void) { return 0; }' | \
+            "$SDK/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$SDK/sysroot" \
+            -x c - -shared -fPIC -Wl,-soname,libhilog.so -o "$STAGE/lib/libhilog.so"
           cat > "$STAGE/lib/pkgconfig/libhilog.pc" <<EOF
           Name: libhilog
           Description: OpenHarmony HiLog
           Version: 1.0.0
           Cflags: -I$HOME/hmos-deps/source/hiviewdfx_hilog/interfaces/native/innerkits/include -I$SDK/sysroot/usr/include
-          Libs: -lhilog_ndk.z
+          Libs: -L$STAGE/lib -lhilog
           EOF
           cat > "$STAGE/lib/pkgconfig/libsurface.pc" <<EOF
           Name: libsurface
@@ -164,6 +168,7 @@ jobs:
             --cross-file "$HOME/ohos-aarch64-cross.ini" \
             --prefix=/compat \
             -Dbuildtype=release \
+            -Db_lundef=false \
             -Dplatforms=ohos \
             -Dgallium-drivers=zink \
             -Dvulkan-drivers=freedreno \
