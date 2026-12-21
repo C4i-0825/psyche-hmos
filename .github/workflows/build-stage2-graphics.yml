@@ -127,6 +127,8 @@ jobs:
           git apply --stat "$HOME/sheng/external/patches/source--mesa3d.patch"
           git apply "$HOME/sheng/external/patches/source--mesa3d.patch"
           cp -rv "$HOME/sheng/external/overlays/source--mesa3d/"* "$HOME/mesa3d/"
+          # Ensure meson allows EGL/DRI for platform=ohos (since with_platform_ohos disables system_has_kms_drm)
+          sed -i 's/or with_platform_android,/or with_platform_android or with_platform_ohos,/g' "$HOME/mesa3d/meson.build"
 
           PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig:$STAGE/share/pkgconfig" \
           meson setup "$HOME/mesa3d/build" "$HOME/mesa3d" \
@@ -138,8 +140,11 @@ jobs:
             -Dvulkan-drivers=freedreno \
             -Dfreedreno-kmds=kgsl \
             -Degl=enabled \
+            -Degl-native-platform=ohos \
+            -Dopengl=false \
             -Dgles1=disabled \
             -Dgles2=enabled \
+            -Dgbm=disabled \
             -Dglx=disabled \
             -Dllvm=disabled \
             -Dshared-glapi=enabled \
