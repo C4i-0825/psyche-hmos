@@ -36,10 +36,13 @@ jobs:
           mkdir -p "$HOME/ohos-sdk"
           curl -fSL "https://repo.huaweicloud.com/openharmony/os/5.1.0-Release/ohos-sdk-windows_linux-public.tar.gz" \
             -o "$HOME/ohos-sdk.tar.gz"
-          tar -xzf "$HOME/ohos-sdk.tar.gz" -C "$HOME/ohos-sdk" --wildcards 'linux/native-linux-*.zip'
+          tar -xzf "$HOME/ohos-sdk.tar.gz" -C "$HOME/ohos-sdk" --wildcards '*native-linux-*.zip'
           rm -f "$HOME/ohos-sdk.tar.gz"
-          unzip -q "$HOME/ohos-sdk/linux/native-linux-"*.zip -d "$HOME/ohos-sdk/linux"
-          rm -f "$HOME/ohos-sdk/linux/native-linux-"*.zip
+          NATIVE_ZIP="$(find "$HOME/ohos-sdk" -name 'native-linux-*.zip' | head -n 1)"
+          echo "Found native zip: $NATIVE_ZIP"
+          mkdir -p "$HOME/ohos-sdk/linux"
+          unzip -q "$NATIVE_ZIP" -d "$HOME/ohos-sdk/linux"
+          rm -f "$NATIVE_ZIP"
           ls -la "$HOME/ohos-sdk/linux/native"
           "$HOME/ohos-sdk/linux/native/llvm/bin/clang" --version
 
