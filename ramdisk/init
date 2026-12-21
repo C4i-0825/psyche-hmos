@@ -1,0 +1,91 @@
+#!/bin/busybox sh
+# Stage 0 early-bringup PID1 for Xiaomi 12X (psyche)
+# Inspired by PaeoniaOS/core/early-bringup:
+#   1) Mounts sda37 (label=hmos) and persists boot + hardware probe logs to /hmos/logs/
+#   2) Exposes a USB CDC-ACM serial console (/dev/ttyGS0) over a600000.dwc3
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox mkdir -p /proc /sys /dev /tmp /run /hmos /sys/kernel/config
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox mkdir -p /dev/pts /dev/shm
+/bin/busybox mount -t devpts devpts /dev/pts
+/bin/busybox mount -t configfs none /sys/kernel/config 2>/dev/null || true
+
+# Wait up to 8s for UFS sda37 to appear
+HMOS_DEV=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  if [ -b /dev/block/sda37 ]; then
+    HMOS_DEV=/dev/block/sda37
+    break
+  elif [ -b /dev/sda37 ]; then
+    HMOS_DEV=/dev/sda37
+    break
+  fi
+  /bin/busybox usleep 500000
+done
+
+LOGFILE=/tmp/stage0-boot.log
+if [ -n "$HMOS_DEV" ]; then
+  if /bin/busybox mount -t ext4 -o rw,noatime "$HMOS_DEV" /hmos 2>/dev/null; then
+    /bin/busybox mkdir -p /hmos/logs /hmos/images /hmos/data /hmos/compat
+    LOGFILE=/hmos/logs/stage0-boot.log
+  fi
+fi
+
+{
+  echo "=========================================="
+  echo "psyche-hmos Stage 0 Early Bring-up Log"
+  echo "=========================================="
+  echo "Kernel: $(/bin/busybox uname -a)"
+  echo "Cmdline: $(/bin/busybox cat /proc/cmdline)"
+  echo "HMOS_DEV: ${HMOS_DEV:-NOT_FOUND}"
+  echo "--- Block devices ---"
+  /bin/busybox ls -la /dev/sda* /dev/block/sda* 2>&1 || true
+  echo "--- Graphics & GPU ---"
+  /bin/busybox ls -la /dev/dri /dev/kgsl-3d0 /dev/graphics 2>&1 || true
+  echo "--- Input devices ---"
+  /bin/busybox cat /proc/bus/input/devices 2>&1 || true
+  echo "--- Binder & EROFS ---"
+  /bin/busybox grep -E 'erofs|ext4|overlay|binder' /proc/filesystems 2>&1 || true
+  /bin/busybox ls -la /dev/*binder* 2>&1 || true
+  echo "--- USB UDC ---"
+  /bin/busybox ls -la /sys/class/udc 2>&1 || true
+  echo "--- /hmos/images ---"
+  /bin/busybox ls -lh /hmos/images 2>&1 || true
+  echo "--- dmesg (tail 120) ---"
+  /bin/busybox dmesg | /bin/busybox tail -n 120
+} > "$LOGFILE" 2>&1
+/bin/busybox sync
+
+# Bring up ConfigFS USB CDC-ACM console on a600000.dwc3
+GADGET=/sys/kernel/config/usb_gadget/g1
+if [ -d /sys/kernel/config/usb_gadget ]; then
+  /bin/busybox mkdir -p "$GADGET"
+  echo 0x18d1 > "$GADGET/idVendor"
+  echo 0x4ee7 > "$GADGET/idProduct"
+  /bin/busybox mkdir -p "$GADGET/strings/0x409"
+  echo "psyche-hmos-stage0" > "$GADGET/strings/0x409/serialnumber"
+  echo "Xiaomi" > "$GADGET/strings/0x409/manufacturer"
+  echo "psyche-hmos CDC-ACM" > "$GADGET/strings/0x409/product"
+  /bin/busybox mkdir -p "$GADGET/configs/c.1/strings/0x409"
+  echo "acm" > "$GADGET/configs/c.1/strings/0x409/configuration"
+  /bin/busybox mkdir -p "$GADGET/functions/acm.gs0"
+  /bin/busybox ln -s "$GADGET/functions/acm.gs0" "$GADGET/configs/c.1/" 2>/dev/null || true
+  UDC="$(/bin/busybox ls /sys/class/udc 2>/dev/null | /bin/busybox head -n 1)"
+  if [ -n "$UDC" ]; then
+    echo "$UDC" > "$GADGET/UDC" 2>/dev/null || true
+    echo "USB CDC-ACM bound to UDC=$UDC" >> "$LOGFILE"
+    /bin/busybox sync
+  fi
+fi
+
+# Spawn interactive shell on /dev/ttyGS0 if available, otherwise keep alive
+while true; do
+  if [ -c /dev/ttyGS0 ]; then
+    /bin/busybox setsid /bin/busybox cttyhack /bin/busybox sh </dev/ttyGS0 >/dev/ttyGS0 2>&1
+  fi
+  /bin/busybox sleep 2
+done

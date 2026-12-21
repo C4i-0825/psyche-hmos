@@ -1,0 +1,160 @@
+name: Stage 0 - Build psyche 4.19 Kernel & Boot Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - 'ramdisk/**'
+      - '.github/workflows/build-stage0-kernel.yml'
+
+jobs:
+  build-stage0:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout psyche-hmos
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libelf-dev libncurses-dev libssl-dev lz4 python3 \
+            u-boot-tools xz-utils zip zstd device-tree-compiler \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
+            busybox-static
+
+      - name: Download ZyC Clang 15 (matches SM8250 4.19)
+        run: |
+          mkdir -p "$HOME/clang"
+          curl -sL "https://github.com/ZyCromerZ/Clang/releases/download/15.0.7-20231111-release/Clang-15.0.7-20231111.tar.gz" \
+            | tar -xz -C "$HOME/clang"
+          "$HOME/clang/bin/clang" --version
+
+      - name: Clone LineageOS SM8250 4.19 kernel source
+        run: |
+          git clone --depth=1 -b lineage-24.0 \
+            https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git \
+            "$GITHUB_WORKSPACE/kernel-src"
+
+      - name: Configure psyche 4.19 kernel + HMOS Stage 0 fragment
+        working-directory: ${{ github.workspace }}/kernel-src
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          mkdir -p out
+
+          # Merge LineageOS psyche configs + our HMOS Stage 0 fragment
+          make O=out \
+            LLVM=1 LLVM_IAS=0 \
+            CC=clang \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            vendor/kona-perf_defconfig \
+            vendor/xiaomi/sm8250-common.config \
+            vendor/xiaomi/psyche.config
+
+          ./scripts/kconfig/merge_config.sh -m -O out \
+            out/.config \
+            "$GITHUB_WORKSPACE/kernel/configs/hmos_psyche.config"
+
+          make O=out \
+            LLVM=1 LLVM_IAS=0 \
+            CC=clang \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            olddefconfig
+
+          echo "=== Verified key HMOS kernel configs ==="
+          grep -E 'CONFIG_EROFS_FS|CONFIG_USB_CONFIGFS_ACM|CONFIG_ANDROID_BINDER|CONFIG_BLK_DEV_LOOP|CONFIG_EXT4_FS=' out/.config || true
+
+      - name: Compile 4.19 kernel Image
+        working-directory: ${{ github.workspace }}/kernel-src
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          make -j"$(nproc)" O=out \
+            LLVM=1 LLVM_IAS=0 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image
+
+          ls -lh out/arch/arm64/boot/Image
+
+      - name: Build Stage 0 ARM64 BusyBox ramdisk
+        run: |
+          mkdir -p work/ramdisk/{bin,sbin,usr/bin,usr/sbin,proc,sys,dev,tmp,run,hmos}
+          # Fetch static aarch64 busybox binary from Debian/Ubuntu or official busybox
+          curl -sL "https://busybox.net/downloads/binaries/1.35.0-arm64-linux-musl/busybox" \
+            -o work/ramdisk/bin/busybox || true
+          if [ ! -s work/ramdisk/bin/busybox ] || ! file work/ramdisk/bin/busybox | grep -q "ARM aarch64"; then
+            # Fallback: extract Ubuntu jammy-ports busybox-static arm64 deb
+            python3 -c '
+import urllib.request, re, gzip, io
+idx = urllib.request.urlopen("http://ports.ubuntu.com/ubuntu-ports/dists/jammy/universe/binary-arm64/Packages.gz").read()
+text = gzip.decompress(idx).decode("utf-8", "ignore")
+m = re.search(r"Package: busybox-static\n(?:.*\n)*?Filename: (\S+)", text)
+assert m, "busybox-static arm64 not found"
+url = "http://ports.ubuntu.com/ubuntu-ports/" + m.group(1)
+print("Downloading", url)
+urllib.request.urlretrieve(url, "busybox-arm64.deb")
+'
+            dpkg-deb -x busybox-arm64.deb work/bb-deb
+            cp work/bb-deb/bin/busybox work/ramdisk/bin/busybox
+          fi
+          chmod +x work/ramdisk/bin/busybox
+          file work/ramdisk/bin/busybox
+          ln -sf busybox work/ramdisk/bin/sh
+          cp ramdisk/init work/ramdisk/init
+          sed -i 's/\r$//' work/ramdisk/init
+          chmod +x work/ramdisk/init
+
+          (cd work/ramdisk && find . | cpio -H newc -o | gzip -9 > "$GITHUB_WORKSPACE/work/ramdisk.cpio.gz")
+          ls -lh work/ramdisk.cpio.gz
+
+      - name: Pack Android Boot Image Header v3 (hmos-stage0-boot.img)
+        run: |
+          curl -sL "https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT" \
+            | base64 -d > work/mkbootimg.py
+          chmod +x work/mkbootimg.py
+
+          mkdir -p release
+          python3 work/mkbootimg.py \
+            --header_version 3 \
+            --os_version 14.0.0 \
+            --os_patch_level 2026-01 \
+            --kernel "$GITHUB_WORKSPACE/kernel-src/out/arch/arm64/boot/Image" \
+            --ramdisk "$GITHUB_WORKSPACE/work/ramdisk.cpio.gz" \
+            --cmdline "console=ttyMSM0,115200n8 androidboot.hardware=qcom androidboot.usbcontroller=a600000.dwc3 loop.max_part=7 printk.always_kmsg_dump=1" \
+            -o release/hmos-stage0-boot.img
+
+          cp "$GITHUB_WORKSPACE/kernel-src/out/arch/arm64/boot/Image" release/Image
+          cp "$GITHUB_WORKSPACE/kernel-src/out/.config" release/kernel.config
+          ls -lh release/
+
+      - name: Upload Stage 0 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: psyche-hmos-stage0-boot
+          path: release/
+          retention-days: 14
