@@ -109,16 +109,7 @@ jobs:
             -o work/ramdisk/bin/busybox || true
           if [ ! -s work/ramdisk/bin/busybox ] || ! file work/ramdisk/bin/busybox | grep -q "ARM aarch64"; then
             # Fallback: extract Ubuntu jammy-ports busybox-static arm64 deb
-            python3 -c '
-import urllib.request, re, gzip, io
-idx = urllib.request.urlopen("http://ports.ubuntu.com/ubuntu-ports/dists/jammy/universe/binary-arm64/Packages.gz").read()
-text = gzip.decompress(idx).decode("utf-8", "ignore")
-m = re.search(r"Package: busybox-static\n(?:.*\n)*?Filename: (\S+)", text)
-assert m, "busybox-static arm64 not found"
-url = "http://ports.ubuntu.com/ubuntu-ports/" + m.group(1)
-print("Downloading", url)
-urllib.request.urlretrieve(url, "busybox-arm64.deb")
-'
+            python3 -c 'import urllib.request, re, gzip; text = gzip.decompress(urllib.request.urlopen("http://ports.ubuntu.com/ubuntu-ports/dists/jammy/universe/binary-arm64/Packages.gz").read()).decode("utf-8", "ignore"); m = re.search(r"Package: busybox-static\n(?:.*\n)*?Filename: (\S+)", text); assert m; url = "http://ports.ubuntu.com/ubuntu-ports/" + m.group(1); print("Downloading", url); urllib.request.urlretrieve(url, "busybox-arm64.deb")'
             dpkg-deb -x busybox-arm64.deb work/bb-deb
             cp work/bb-deb/bin/busybox work/ramdisk/bin/busybox
           fi
