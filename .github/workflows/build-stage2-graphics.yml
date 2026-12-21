@@ -166,7 +166,7 @@ jobs:
             -Dfreedreno-kmds=kgsl \
             -Degl=enabled \
             -Degl-native-platform=ohos \
-            -Dopengl=false \
+            -Dopengl=true \
             -Dgles1=disabled \
             -Dgles2=enabled \
             -Dgbm=disabled \
