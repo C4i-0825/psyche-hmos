@@ -20,18 +20,20 @@ jobs:
         uses: actions/cache@v4
         id: ohos-sdk-cache
         with:
-          path: ~/ohos-sdk
-          key: ohos-native-sdk-5.1.0.107-v1
+          path: ~/ohos-sdk/linux/native
+          key: ohos-sdk-5.1.0-native-linux-v1
 
       - name: Download OpenHarmony 5.1.0 Public Native SDK (if cache miss)
         if: steps.ohos-sdk-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/ohos-sdk"
-          SDK_URL="https://repo.huaweicloud.com/openharmony/os/5.1.0-Release/ohos-sdk-windows_linux-public.tar.gz"
-          curl -fSL --retry 3 "$SDK_URL" -o /tmp/ohos-sdk.tar.gz
-          tar -xzf /tmp/ohos-sdk.tar.gz -C "$HOME/ohos-sdk" linux/native-linux-x64-5.1.0.107-Release.zip
-          unzip -q "$HOME/ohos-sdk/linux/native-linux-x64-5.1.0.107-Release.zip" -d "$HOME/ohos-sdk/linux"
-          rm -f /tmp/ohos-sdk.tar.gz "$HOME/ohos-sdk/linux/native-linux-x64-5.1.0.107-Release.zip"
+          curl -fSL "https://repo.huaweicloud.com/openharmony/os/5.1.0-Release/ohos-sdk-windows_linux-public.tar.gz" -o "$HOME/ohos-sdk.tar.gz"
+          tar -xzf "$HOME/ohos-sdk.tar.gz" -C "$HOME/ohos-sdk" --wildcards '*native-linux-*.zip'
+          rm -f "$HOME/ohos-sdk.tar.gz"
+          NATIVE_ZIP="$(find "$HOME/ohos-sdk" -name 'native-linux-*.zip' | head -n 1)"
+          mkdir -p "$HOME/ohos-sdk/linux"
+          unzip -q "$NATIVE_ZIP" -d "$HOME/ohos-sdk/linux"
+          rm -f "$NATIVE_ZIP"
 
       - name: Clone AnyHarmonyOSNext + OpenHarmony HDI headers & patch for Xiaomi 12X
         run: |
