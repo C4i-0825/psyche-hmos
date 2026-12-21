@@ -108,6 +108,10 @@ jobs:
           echo "Using libc++: $LIBCPP"
           cp -f "$LIBCPP" "$HOME/sheng/work/donor-hdi-link/libc++.so"
           export SHENG_DONOR_LINK="$HOME/sheng/work/donor-hdi-link"
+          # HarmonyOS NEXT /system/lib64/libc++.so uses std::__h while public OHOS NDK uses std::__n1;
+          # allow unresolved std::__h symbols at cross-link time so runtime binds directly to /system/lib64/libc++.so
+          sed -i "s/'-Wl,-z,defs'/'-Wl,--unresolved-symbols=ignore-all'/g" tools/build_current.py
+          sed -i "s/'-nostdlib++'/'-nostdlib++','-Wl,--unresolved-symbols=ignore-all'/g" tools/build_current.py
 
           python3 tools/build_current.py composer allocator display-wake display-mode touch touch-launcher
           ls -lh work/current-build/
