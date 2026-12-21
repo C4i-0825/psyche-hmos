@@ -1,0 +1,103 @@
+name: Build Psyche Display & Buffer VDI (Fast)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-vdi:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout psyche-hmos
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config python3-pip curl unzip git
+          python3 -m pip install --upgrade "meson>=1.1.0"
+
+      - name: Restore OpenHarmony 5.1.0 Public Native SDK (cached)
+        uses: actions/cache@v4
+        id: ohos-sdk-cache
+        with:
+          path: ~/ohos-sdk
+          key: ohos-native-sdk-5.1.0.107-v1
+
+      - name: Download OpenHarmony 5.1.0 Public Native SDK (if cache miss)
+        if: steps.ohos-sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/ohos-sdk"
+          SDK_URL="https://repo.huaweicloud.com/openharmony/os/5.1.0-Release/ohos-sdk-windows_linux-public.tar.gz"
+          curl -fSL --retry 3 "$SDK_URL" -o /tmp/ohos-sdk.tar.gz
+          tar -xzf /tmp/ohos-sdk.tar.gz -C "$HOME/ohos-sdk" linux/native-linux-x64-5.1.0.107-Release.zip
+          unzip -q "$HOME/ohos-sdk/linux/native-linux-x64-5.1.0.107-Release.zip" -d "$HOME/ohos-sdk/linux"
+          rm -f /tmp/ohos-sdk.tar.gz "$HOME/ohos-sdk/linux/native-linux-x64-5.1.0.107-Release.zip"
+
+      - name: Clone AnyHarmonyOSNext + OpenHarmony HDI headers & patch for Xiaomi 12X
+        run: |
+          mkdir -p "$HOME/hmos-deps/source" "$HOME/hmos-deps/stage"
+          git clone --depth=1 https://github.com/AnyHarmonyOSNext/anyhmos_xiaomi_sheng.git "$HOME/sheng"
+          for repo in drivers_hdf_core drivers_peripheral drivers_interface hiviewdfx_hilog commonlibrary_c_utils communication_ipc; do
+            git clone --depth=1 "https://github.com/openharmony/${repo}.git" "$HOME/hmos-deps/source/${repo}"
+          done
+          python3 tools/patch_vdi_psyche.py "$HOME/sheng"
+
+      - name: Build static libdrm.a
+        run: |
+          SDK="$HOME/ohos-sdk/linux/native"
+          STAGE="$HOME/hmos-deps/stage"
+          git clone --depth=1 -b libdrm-2.4.122 https://gitlab.freedesktop.org/mesa/drm.git "$HOME/drm"
+          cat > "$HOME/ohos-aarch64-cross.ini" <<EOF
+          [binaries]
+          c = '$SDK/llvm/bin/clang'
+          cpp = '$SDK/llvm/bin/clang++'
+          ar = '$SDK/llvm/bin/llvm-ar'
+          strip = '$SDK/llvm/bin/llvm-strip'
+          pkg-config = 'pkg-config'
+          [built-in options]
+          c_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
+          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+          cpp_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
+          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+          meson setup "$HOME/drm/build" "$HOME/drm" \
+            --cross-file "$HOME/ohos-aarch64-cross.ini" \
+            --prefix="$STAGE" --default-library=static \
+            -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled \
+            -Dvmwgfx=disabled -Domap=disabled -Dexynos=disabled -Dfreedreno=enabled \
+            -Dtegra=disabled -Dvc4=disabled -Detnaviv=disabled \
+            -Dcairo-tests=disabled -Dman-pages=disabled -Dvalgrind=disabled \
+            -Dfreedreno-kgsl=true -Dinstall-test-programs=false -Dtests=false -Dudev=false
+          ninja -C "$HOME/drm/build" install
+
+      - name: Build patched composer & allocator VDI (.z.so)
+        run: |
+          cd "$HOME/sheng"
+          export SHENG_SDK="$HOME/ohos-sdk/linux/native"
+          export SHENG_DEPS="$HOME/hmos-deps"
+          export SHENG_UPSTREAM="$HOME/hmos-deps/source"
+          export SHENG_STAGE="$HOME/hmos-deps/stage"
+          mkdir -p "$HOME/sheng/work/donor-hdi-link"
+          echo 'void _psyche_libcpp_stub(void) {}' | \
+            "$SHENG_SDK/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$SHENG_SDK/sysroot" \
+            -x c - -shared -fPIC -Wl,-soname,libc++.so -o "$HOME/sheng/work/donor-hdi-link/libc++.so"
+          export SHENG_DONOR_LINK="$HOME/sheng/work/donor-hdi-link"
+          sed -i "s/'-Wl,-z,defs'/'-Wl,--unresolved-symbols=ignore-all'/g" tools/build_current.py
+          sed -i "s/'-nostdlib++'/'-nostdlib++','-Wl,--unresolved-symbols=ignore-all'/g" tools/build_current.py
+          python3 tools/build_current.py composer allocator
+          mkdir -p "$GITHUB_WORKSPACE/out-vdi"
+          cp -v work/current-build/libdisplay_composer_vdi_impl.z.so "$GITHUB_WORKSPACE/out-vdi/"
+          cp -v work/current-build/libdisplay_buffer_vdi_impl.z.so "$GITHUB_WORKSPACE/out-vdi/"
+          readelf -d "$GITHUB_WORKSPACE/out-vdi/libdisplay_composer_vdi_impl.z.so" | grep NEEDED
+          readelf -d "$GITHUB_WORKSPACE/out-vdi/libdisplay_buffer_vdi_impl.z.so" | grep NEEDED
+
+      - name: Upload patched VDI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: psyche-vdi-patched
+          path: out-vdi/
