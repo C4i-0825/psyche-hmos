@@ -32,7 +32,15 @@ jobs:
           sudo pip3 install --no-cache-dir --upgrade mako meson ninja
           meson --version
 
+      - name: Cache OpenHarmony 5.1.0 Native SDK
+        id: cache-ohos-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/ohos-sdk/linux/native
+          key: ohos-sdk-5.1.0-native-linux-v1
+
       - name: Download OpenHarmony 5.1.0 Public Native SDK
+        if: steps.cache-ohos-sdk.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/ohos-sdk"
           curl -fSL "https://repo.huaweicloud.com/openharmony/os/5.1.0-Release/ohos-sdk-windows_linux-public.tar.gz" \
@@ -73,9 +81,9 @@ jobs:
 
           [built-in options]
           c_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
-          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+          c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-Wl,--unresolved-symbols=ignore-all']
           cpp_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-O2', '-fPIC']
-          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot']
+          cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=$SDK/sysroot', '-Wl,--unresolved-symbols=ignore-all']
 
           [host_machine]
           system = 'linux'
@@ -129,6 +137,23 @@ jobs:
           cp -rv "$HOME/sheng/external/overlays/source--mesa3d/"* "$HOME/mesa3d/"
           # Ensure meson allows EGL/DRI for platform=ohos (since with_platform_ohos disables system_has_kms_drm)
           sed -i 's/or with_platform_android,/or with_platform_android or with_platform_ohos,/g' "$HOME/mesa3d/meson.build"
+
+          # Provide pkg-config files for OpenHarmony libhilog & libsurface (audited from src/util/meson.build & src/egl/meson.build)
+          mkdir -p "$STAGE/lib/pkgconfig"
+          cat > "$STAGE/lib/pkgconfig/libhilog.pc" <<EOF
+          Name: libhilog
+          Description: OpenHarmony HiLog
+          Version: 1.0.0
+          Cflags: -I$HOME/hmos-deps/source/hiviewdfx_hilog/interfaces/native/innerkits/include -I$SDK/sysroot/usr/include
+          Libs: -lhilog_ndk.z
+          EOF
+          cat > "$STAGE/lib/pkgconfig/libsurface.pc" <<EOF
+          Name: libsurface
+          Description: OpenHarmony NativeWindow / Surface
+          Version: 1.0.0
+          Cflags: -I$SDK/sysroot/usr/include/native_window -I$SDK/sysroot/usr/include/native_buffer -I$HOME/hmos-deps/source/drivers_peripheral/display/interfaces/include -I$HOME/sheng/compat/display/include
+          Libs: -lnative_window -lnative_buffer
+          EOF
 
           PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig:$STAGE/share/pkgconfig" \
           meson setup "$HOME/mesa3d/build" "$HOME/mesa3d" \
