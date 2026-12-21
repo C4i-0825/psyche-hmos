@@ -137,6 +137,8 @@ jobs:
           cp -rv "$HOME/sheng/external/overlays/source--mesa3d/"* "$HOME/mesa3d/"
           # Ensure meson allows EGL/DRI for platform=ohos (since with_platform_ohos disables system_has_kms_drm)
           sed -i 's/or with_platform_android,/or with_platform_android or with_platform_ohos,/g' "$HOME/mesa3d/meson.build"
+          # OpenHarmony third_party_mesa3d renamed shared_glapi_lib -> libglapi in shared-glapi/meson.build
+          echo 'shared_glapi_lib = libglapi' >> "$HOME/mesa3d/src/mapi/shared-glapi/meson.build"
 
           # Provide pkg-config files for OpenHarmony libhilog & libsurface (audited from src/util/meson.build & src/egl/meson.build)
           mkdir -p "$STAGE/lib/pkgconfig"
