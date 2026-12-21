@@ -16,6 +16,16 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 /bin/busybox mount -t devpts devpts /dev/pts
 /bin/busybox mount -t configfs none /sys/kernel/config 2>/dev/null || true
 
+# Mount binderfs and expose /dev/binder, /dev/hwbinder, /dev/vndbinder
+/bin/busybox mkdir -p /dev/binderfs
+if /bin/busybox mount -t binder binder /dev/binderfs 2>/dev/null; then
+  /bin/busybox chmod 0666 /dev/binderfs/* 2>/dev/null || true
+  /bin/busybox ln -sf /dev/binderfs/binder /dev/binder
+  /bin/busybox ln -sf /dev/binderfs/hwbinder /dev/hwbinder
+  /bin/busybox ln -sf /dev/binderfs/vndbinder /dev/vndbinder
+fi
+/bin/busybox chmod 0666 /dev/access_token_id 2>/dev/null || true
+
 # 1) Wait up to 10s for UFS sda37
 HMOS_DEV=""
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do

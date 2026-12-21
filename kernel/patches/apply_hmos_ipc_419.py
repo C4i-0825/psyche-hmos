@@ -152,7 +152,30 @@ def main():
         ),
     ])
 
-    print("All HarmonyOS NEXT 4.19 IPC patches applied successfully!")
+    print("6) Patching fs/erofs/inode.c (allow cross-block inline symlinks via page_symlink fallback)...")
+    erofs_inode = os.path.join(kdir, "fs", "erofs", "inode.c")
+    if os.path.exists(erofs_inode):
+        patch_file(erofs_inode, [
+            (
+                "fallback to erofs_symlink_iops when inline symlink crosses page boundary",
+                '\tif (m_pofs + inode->i_size > PAGE_SIZE) {\n'
+                '\t\tkfree(lnk);\n'
+                '\t\terofs_err(inode->i_sb,\n'
+                '\t\t\t  "inline data cross block boundary @ nid %llu",\n'
+                '\t\t\t  vi->nid);\n'
+                '\t\tDBG_BUGON(1);\n'
+                '\t\treturn -EFSCORRUPTED;\n'
+                '\t}\n',
+                '\tif (m_pofs + inode->i_size > PAGE_SIZE) {\n'
+                '\t\tkfree(lnk);\n'
+                '\t\tinode->i_op = &erofs_symlink_iops;\n'
+                '\t\treturn 0;\n'
+                '\t}\n',
+                "replace",
+            ),
+        ])
+
+    print("All HarmonyOS NEXT 4.19 IPC & EROFS patches applied successfully!")
 
 
 if __name__ == "__main__":
