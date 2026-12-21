@@ -185,10 +185,12 @@ jobs:
             -Dzstd=disabled \
             -Dxmlconfig=disabled \
             -Dglvnd=false \
+            -Dbuild-tests=false \
             -Dandroid-libbacktrace=disabled \
             -Dshader-cache=enabled || true
 
           if [ -d "$HOME/mesa3d/build" ] && [ -f "$HOME/mesa3d/build/build.ninja" ]; then
+            sed -i 's/-Wl,-rpath, //g' "$HOME/mesa3d/build/build.ninja"
             ninja -C "$HOME/mesa3d/build" -j"$(nproc)"
             DESTDIR="$HOME/mesa-stage" ninja -C "$HOME/mesa3d/build" install
             find "$HOME/mesa-stage" -type f -ls
