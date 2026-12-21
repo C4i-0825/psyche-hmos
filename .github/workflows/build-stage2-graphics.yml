@@ -99,8 +99,8 @@ jobs:
           ls -lh "$STAGE/lib/libdrm.a"
 
       - name: Build Display VDI, Buffer VDI, Display Wake & Touch Bridge
-        working-directory: ${{ env.HOME }}/sheng
         run: |
+          cd "$HOME/sheng"
           export SHENG_SDK="$HOME/ohos-sdk/linux/native"
           export SHENG_DEPS="$HOME/hmos-deps"
           export SHENG_UPSTREAM="$HOME/hmos-deps/source"
