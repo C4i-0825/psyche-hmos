@@ -39,7 +39,7 @@ jobs:
         run: |
           mkdir -p "$HOME/hmos-deps/source" "$HOME/hmos-deps/stage"
           git clone --depth=1 https://github.com/AnyHarmonyOSNext/anyhmos_xiaomi_sheng.git "$HOME/sheng"
-          for repo in drivers_hdf_core drivers_peripheral drivers_interface hiviewdfx_hilog commonlibrary_c_utils communication_ipc; do
+          for repo in drivers_hdf_core drivers_peripheral drivers_interface hiviewdfx_hilog commonlibrary_c_utils communication_ipc security_huks; do
             git clone --depth=1 "https://github.com/openharmony/${repo}.git" "$HOME/hmos-deps/source/${repo}"
           done
           python3 tools/patch_vdi_psyche.py "$HOME/sheng"
@@ -85,18 +85,20 @@ jobs:
           export SHENG_UPSTREAM="$HOME/hmos-deps/source"
           export SHENG_STAGE="$HOME/hmos-deps/stage"
           mkdir -p "$HOME/sheng/work/donor-hdi-link"
-          echo 'void _psyche_libcpp_stub(void) {}' | \
-            "$SHENG_SDK/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$SHENG_SDK/sysroot" \
-            -x c - -shared -fPIC -Wl,-soname,libc++.so -o "$HOME/sheng/work/donor-hdi-link/libc++.so"
+          for soname in libc++.so libcrypto_openssl.z.so libhukssdk.z.so; do
+            echo 'void _psyche_stub(void) {}' | \
+              "$SHENG_SDK/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$SHENG_SDK/sysroot" \
+              -x c - -shared -fPIC -Wl,-soname,"$soname" -o "$HOME/sheng/work/donor-hdi-link/$soname"
+          done
           export SHENG_DONOR_LINK="$HOME/sheng/work/donor-hdi-link"
           sed -i "s/'-Wl,-z,defs'/'-Wl,--unresolved-symbols=ignore-all'/g" tools/build_current.py
           sed -i "s/'-nostdlib++'/'-nostdlib++','-Wl,--unresolved-symbols=ignore-all'/g" tools/build_current.py
-          python3 tools/build_current.py composer allocator
+          python3 tools/build_current.py composer allocator account-hmac storage-no-tee storage-launcher database
           mkdir -p "$GITHUB_WORKSPACE/out-vdi"
-          cp -v work/current-build/libdisplay_composer_vdi_impl.z.so "$GITHUB_WORKSPACE/out-vdi/"
-          cp -v work/current-build/libdisplay_buffer_vdi_impl.z.so "$GITHUB_WORKSPACE/out-vdi/"
-          readelf -d "$GITHUB_WORKSPACE/out-vdi/libdisplay_composer_vdi_impl.z.so" | grep NEEDED
-          readelf -d "$GITHUB_WORKSPACE/out-vdi/libdisplay_buffer_vdi_impl.z.so" | grep NEEDED
+          for f in libdisplay_composer_vdi_impl.z.so libdisplay_buffer_vdi_impl.z.so libsheng_account_hmac.so libsheng_ram_no_tee.so storage-ram-launcher libdbkeys.so; do
+            cp -v "work/current-build/$f" "$GITHUB_WORKSPACE/out-vdi/"
+            readelf -d "$GITHUB_WORKSPACE/out-vdi/$f" | grep NEEDED || true
+          done
 
       - name: Upload patched VDI artifact
         uses: actions/upload-artifact@v4

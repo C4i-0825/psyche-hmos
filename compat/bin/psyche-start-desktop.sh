@@ -17,11 +17,11 @@ $B sleep 2
 echo "[psyche-desktop] Initializing main user storage..."
 /system/bin/sdc filecrypt init_main_user 2>&1 || true
 
-echo "[psyche-desktop] Starting storage, kvdata, huks, account, installs, appspawn, theme, wallpaper, ui..."
-for g in storage kvdata huks account installs appspawn theme wallpaper ui; do
+echo "[psyche-desktop] Starting devmgr, storage, kvdata, huks, account, installs, appspawn, theme, wallpaper, ui..."
+for g in devmgr storage kvdata huks account installs appspawn theme wallpaper ui; do
   $P set "psyche.debug.start.$g" true
 done
-$B sleep 3
+$B sleep 4
 
 echo "[psyche-desktop] Starting render_service + touch..."
 $P set psyche.debug.start.render true

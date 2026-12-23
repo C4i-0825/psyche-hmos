@@ -161,6 +161,15 @@ if [ -f "$COMPAT/etc/hdf_default.hcb" ]; then
   log "Installed hdf_default.hcb -> /system & /chip_prod"
 fi
 
+# 6b. Install psyche desktop SA profiles (eager installs SA:511, clean foundation-app-core, device_manager SA:4802)
+for prof in installs.json foundation.json device_manager.json; do
+  if [ -f "$COMPAT/etc/$prof" ]; then
+    /bin/busybox cp -f "$COMPAT/etc/$prof" "$ROOT/system/profile/$prof"
+    /bin/busybox chmod 0644 "$ROOT/system/profile/$prof"
+    log "Installed /system/profile/$prof"
+  fi
+done
+
 # Turn OLED panel backlight up to visible level (2048 / 4095)
 echo 2048 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
 
