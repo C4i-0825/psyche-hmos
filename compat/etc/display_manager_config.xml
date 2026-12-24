@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Configs>
+  <dpi>440</dpi>
+  <defaultDeviceRotationOffset>0</defaultDeviceRotationOffset>
+  <defaultDisplayCutoutPath>M504 28 L576 28 v 72 h -72 Z</defaultDisplayCutoutPath>
+  <supportRotateWithSensor enable="true"/>
+  <externalScreenDefaultMode>mirror</externalScreenDefaultMode>
+  <castBundleName>com.huawei.hmos.huaweicast</castBundleName>
+  <castAbilityName>CastSourceServiceAbility</castAbilityName>
+</Configs>

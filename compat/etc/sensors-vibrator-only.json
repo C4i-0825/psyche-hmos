@@ -1,0 +1,15 @@
+{
+    "process": "sensors",
+    "systemability": [
+        {
+            "name": 3602,
+            "libpath": "libmiscdevice_service.z.so",
+            "run-on-create": true,
+            "distributed": false,
+            "dump_level": 1,
+            "min_hdi_proxy_version": [
+                "libvibrator_proxy_2.0.z.so"
+            ]
+        }
+    ]
+}

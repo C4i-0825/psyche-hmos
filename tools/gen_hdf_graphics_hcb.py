@@ -77,10 +77,56 @@ def build_hcb() -> bytes:
         enc_node("device_composer", [composer_dev0]),
     ])
 
+    wifi_dev0 = enc_node("device0", [
+        enc_attr("policy", 2),
+        enc_attr("priority", 100),
+        enc_attr("preload", 0),
+        enc_attr("permission", 0o664),
+        enc_attr("moduleName", "libwifi_hdi_c_device.z.so"),
+        enc_attr("serviceName", "wlan_interface_service"),
+        enc_attr("deviceMatchAttr", ""),
+    ])
+    wifi_chip_dev0 = enc_node("device0", [
+        enc_attr("policy", 2),
+        enc_attr("priority", 100),
+        enc_attr("preload", 0),
+        enc_attr("permission", 0o664),
+        enc_attr("moduleName", "libchip_hdi_driver.z.so"),
+        enc_attr("serviceName", "chip_interface_service"),
+        enc_attr("deviceMatchAttr", ""),
+    ])
+    wifi_host = enc_node("wifi_host", [
+        enc_attr("hostName", "wifi_host"),
+        enc_attr("priority", 50),
+        enc_attr("uid", "wifi_host"),
+        enc_attr("gid", ["wifi_host", "wifi_group"]),
+        enc_node("wifi_c_device", [wifi_dev0]),
+        enc_node("wifi_chip_device", [wifi_chip_dev0]),
+    ])
+
+    wpa_dev0 = enc_node("device0", [
+        enc_attr("policy", 2),
+        enc_attr("preload", 2),
+        enc_attr("priority", 100),
+        enc_attr("permission", 0o664),
+        enc_attr("moduleName", "libwpa_hdi_c_device.z.so"),
+        enc_attr("serviceName", "wpa_interface_service"),
+        enc_attr("deviceMatchAttr", ""),
+    ])
+    wpa_host = enc_node("wpa", [
+        enc_attr("hostName", "wpa_host"),
+        enc_attr("priority", 50),
+        enc_attr("uid", "wifi"),
+        enc_attr("gid", ["wifi", "wifi_group", "wifi_host"]),
+        enc_node("wpa_device", [wpa_dev0]),
+    ])
+
     device_info = enc_node("device_info", [
         enc_attr("match_attr", "hdf_manager"),
         allocator_host,
         composer_host,
+        wifi_host,
+        wpa_host,
     ])
 
     root = enc_node("root", [

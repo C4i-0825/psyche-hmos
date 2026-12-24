@@ -109,24 +109,27 @@ def main():
             "after",
         ),
         (
-            "add hmos_sender_token/hmos_first_token to binder_transaction",
+            "add hmos_sender_token/hmos_first_token/hmos_sender_pid to binder_transaction",
             "struct binder_transaction {\n",
-            "\tu64 hmos_sender_token;\n\tu64 hmos_first_token;\n",
+            "\tu64 hmos_sender_token;\n\tu64 hmos_first_token;\n\tpid_t hmos_sender_pid;\n",
             "after",
         ),
     ])
 
     patch_file(binder_c, [
         (
-            "capture sender tokens in binder_transaction()",
+            "capture sender tokens and oneway sender_pid in binder_transaction()",
             "\tt->sender_euid = task_euid(proc->tsk);\n",
             "\tt->hmos_sender_token = current->hmos_token;\n"
-            "\tt->hmos_first_token = current->hmos_ftoken;\n",
+            "\tt->hmos_first_token = current->hmos_ftoken ? current->hmos_ftoken : current->hmos_token;\n"
+            "\tt->hmos_sender_pid = proc->pid;\n",
             "after",
         ),
         (
-            "deliver sender tokens in binder_thread_read()",
+            "deliver sender tokens and preserve oneway sender_pid in binder_thread_read()",
             "\t\ttrd->sender_euid = from_kuid(current_user_ns(), t->sender_euid);\n",
+            "\t\tif (!trd->sender_pid)\n"
+            "\t\t\ttrd->sender_pid = t->hmos_sender_pid;\n"
             "\t\tthread->hmos_tokens.sender = t->hmos_sender_token;\n"
             "\t\tthread->hmos_tokens.first = t->hmos_first_token;\n",
             "after",
@@ -175,7 +178,62 @@ def main():
             ),
         ])
 
-    print("All HarmonyOS NEXT 4.19 IPC & EROFS patches applied successfully!")
+    print("7) Patching drivers/dma-buf/dma-buf.c (fix LineageOS 4.19 double spin_lock(&dmabuf->name_lock) deadlock)...")
+    dmabuf_c = os.path.join(kdir, "drivers", "dma-buf", "dma-buf.c")
+    if os.path.exists(dmabuf_c):
+        patch_file(dmabuf_c, [
+            (
+                "remove duplicate spin_lock(&dmabuf->name_lock) in dma_buf_set_name()",
+                '\tmutex_lock(&dmabuf->lock);\n'
+                '\tspin_lock(&dmabuf->name_lock);\n'
+                '\tif (!list_empty(&dmabuf->attachments)) {\n'
+                '\t\tret = -EBUSY;\n'
+                '\t\tkfree(name);\n'
+                '\t\tgoto out_unlock;\n'
+                '\t}\n'
+                '\tspin_lock(&dmabuf->name_lock);\n'
+                '\tkfree(dmabuf->name);\n'
+                '\tdmabuf->name = name;\n'
+                '\tspin_unlock(&dmabuf->name_lock);\n'
+                '\n'
+                'out_unlock:\n'
+                '\tspin_unlock(&dmabuf->name_lock);\n'
+                '\tmutex_unlock(&dmabuf->lock);\n',
+                '\tmutex_lock(&dmabuf->lock);\n'
+                '\tif (!list_empty(&dmabuf->attachments)) {\n'
+                '\t\tret = -EBUSY;\n'
+                '\t\tkfree(name);\n'
+                '\t\tgoto out_unlock;\n'
+                '\t}\n'
+                '\tspin_lock(&dmabuf->name_lock);\n'
+                '\tkfree(dmabuf->name);\n'
+                '\tdmabuf->name = name;\n'
+                '\tspin_unlock(&dmabuf->name_lock);\n'
+                '\n'
+                'out_unlock:\n'
+                '\tmutex_unlock(&dmabuf->lock);\n',
+                "replace",
+            ),
+        ])
+
+    print("8) Patching drivers/net/wireless/cnss2/qmi.c (single-client QMI mode without Android cnss-daemon)...")
+    cnss_qmi_c = os.path.join(kdir, "drivers", "net", "wireless", "cnss2", "qmi.c")
+    if os.path.exists(cnss_qmi_c):
+        patch_file(cnss_qmi_c, [
+            (
+                "force req->num_clients = 1 so QCA6390 firmware proceeds without cnss-daemon",
+                '\tif (test_bit(ENABLE_DAEMON_SUPPORT,\n'
+                '\t\t     &plat_priv->ctrl_params.quirks))\n'
+                '\t\treq->num_clients = 2;\n'
+                '\telse\n'
+                '\t\treq->num_clients = 1;\n',
+                '\t/* psyche-hmos: no Android cnss-daemon; use single-client QMI mode */\n'
+                '\treq->num_clients = 1;\n',
+                "replace",
+            ),
+        ])
+
+    print("All HarmonyOS NEXT 4.19 IPC, EROFS, dma-buf & cnss2 patches applied successfully!")
 
 
 if __name__ == "__main__":

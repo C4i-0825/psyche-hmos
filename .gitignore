@@ -1,7 +1,9 @@
+.workbuddy/
 local-backup/
 vendor-ref/
 work/
 release/
+release-*/
 *.img
 __pycache__/
 *.pyc
