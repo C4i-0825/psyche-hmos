@@ -40,6 +40,11 @@ if [ -e /sys/kernel/cnss/fs_ready ]; then
   fi
 fi
 
+echo "[psyche-desktop] Starting tqftpserv (QRTR TFTP service 0x1000) for SDX55M modem..."
+if [ -x /compat/bin/psyche_tqftpserv ] && ! $B pidof psyche_tqftpserv >/dev/null 2>&1; then
+  $B setsid /compat/bin/psyche_tqftpserv >/dev/null 2>&1 </dev/null &
+fi
+
 echo "[psyche-desktop] Starting psyche_pd_mapper + booting SM8250 ADSP in background (so render_service starts before 30s regulator cleanup)..."
 if [ -x /compat/bin/psyche_pd_mapper ] && [ -d /compat/firmware/pd-maps ] && ! $B pidof psyche_pd_mapper >/dev/null 2>&1; then
   $B setsid /compat/bin/psyche_pd_mapper --maps-dir /compat/firmware/pd-maps >/data/local/tmp/pd-mapper.log 2>&1 </dev/null &

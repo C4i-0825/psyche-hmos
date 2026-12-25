@@ -119,7 +119,10 @@ struct __attribute__((packed)) qmi_hdr {
 #define QMI_LOC_EVENT_ENGINE_STATE       0x002B
 #define QMI_LOC_INJECT_UTC_TIME_REQ      0x0038
 #define QMI_LOC_SET_ENGINE_LOCK_REQ      0x003A
+#define QMI_LOC_SET_NMEA_TYPES_REQ       0x003E
 #define QMI_LOC_SET_OPERATION_MODE_REQ   0x004A
+#define QMI_DMS_GET_OPERATING_MODE_REQ   0x002D
+#define QMI_DMS_SET_OPERATING_MODE_REQ   0x002E
 
 /* ---- Global state ---- */
 
@@ -335,6 +338,38 @@ static void *rx_thread_fn(void *arg) {
     return NULL;
 }
 
+/* Best-effort QMI_DMS SET_OPERATING_MODE(ONLINE) so the modem RF is enabled. */
+static void ensure_dms_online(void) {
+    int s = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (s < 0) return;
+    struct sockaddr_qrtr me;
+    socklen_t ml = sizeof(me);
+    memset(&me, 0, sizeof(me));
+    if (getsockname(s, (struct sockaddr *)&me, &ml) != 0) { close(s); return; }
+    struct sockaddr_qrtr ctrl = { .sq_family = AF_QIPCRTR, .sq_node = me.sq_node, .sq_port = 0xfffffffe };
+    struct qrtr_ctrl_pkt lk;
+    memset(&lk, 0, sizeof(lk));
+    lk.cmd = 10; /* QRTR_TYPE_NEW_LOOKUP */
+    lk.server.service = 0x02; /* QMI_DMS */
+    sendto(s, &lk, sizeof(lk), 0, (struct sockaddr *)&ctrl, sizeof(ctrl));
+
+    uint32_t dnode = 0, dport = 0;
+    struct pollfd pfd = { .fd = s, .events = POLLIN };
+    for (int i = 0; i < 8 && poll(&pfd, 1, 200) > 0; i++) {
+        struct qrtr_ctrl_pkt rx;
+        ssize_t n = recv(s, &rx, sizeof(rx), 0);
+        if (n < (ssize_t)sizeof(rx)) break;
+        if (rx.cmd == 4 && rx.server.service == 0x02 && rx.server.node != 0) {
+            dnode = rx.server.node; dport = rx.server.port; break;
+        }
+    }
+    if (!dnode) { close(s); return; }
+
+    uint8_t pl[4] = { 0x01, 0x01, 0x00, 0x00 }; /* TLV 0x01 len 1: ONLINE(0) */
+    send_qmi(s, dnode, dport, QMI_DMS_SET_OPERATING_MODE_REQ, pl, sizeof(pl));
+    close(s);
+}
+
 static int ensure_qmi_connected(void) {
     if (g_qrtr_fd >= 0 && g_loc_node != 0) return 0;
 
@@ -366,11 +401,19 @@ static int ensure_qmi_connected(void) {
     snprintf(msg, sizeof(msg), "Connected to QMI_LOC node=%u port=%u", node, port);
     klog(msg);
 
-    /* Register events: POS(0x1) | SV(0x2) | NMEA(0x4) | ENGINE(0x80) */
+    /* Ensure modem is ONLINE (not LPM/OFFLINE) so RF/GNSS front-end is active */
+    ensure_dms_online();
+
+    /* Register events: POS(0x1) | SV(0x2) | NMEA(0x4) | ENGINE(0x80) | FIX_SESSION(0x100) */
     uint8_t pl[64];
-    uint64_t mask = 0x01 | 0x02 | 0x04 | 0x80;
+    uint64_t mask = 0x01 | 0x02 | 0x04 | 0x80 | 0x100;
     size_t off = append_tlv(pl, 0, 0x01, &mask, 8);
     send_qmi(s, node, port, QMI_LOC_REG_EVENTS_REQ, pl, (uint16_t)off);
+
+    /* Enable all NMEA sentence types */
+    uint32_t nmea_all = 0x0000FFFF;
+    off = append_tlv(pl, 0, 0x01, &nmea_all, 4);
+    send_qmi(s, node, port, QMI_LOC_SET_NMEA_TYPES_REQ, pl, (uint16_t)off);
 
     /* Unlock GNSS engine (lockType = 1 = NONE) */
     uint32_t lock_none = 1;

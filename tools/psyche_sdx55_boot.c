@@ -449,6 +449,119 @@ static void probe_qrtr_services(void) {
     close(s);
 }
 
+/* ---- QMI_DMS: bring modem to ONLINE once it finishes modem_pr/MCFG BOOT ---- */
+struct __attribute__((packed)) dms_qmi_hdr {
+    uint8_t type;    /* 0=REQ, 2=RESP, 4=IND */
+    uint16_t txn_id;
+    uint16_t msg_id;
+    uint16_t len;
+};
+
+static int dms_find_service(int s, uint32_t service, uint32_t *out_node, uint32_t *out_port) {
+    struct sockaddr_qrtr me;
+    socklen_t ml = sizeof(me);
+    memset(&me, 0, sizeof(me));
+    if (getsockname(s, (struct sockaddr *)&me, &ml) != 0) return -1;
+    struct sockaddr_qrtr dst = { .sq_family = AF_QIPCRTR, .sq_node = me.sq_node, .sq_port = 0xfffffffe };
+    struct qrtr_ctrl_pkt pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.cmd = 10; /* QRTR_TYPE_NEW_LOOKUP */
+    pkt.server.service = service;
+    sendto(s, &pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst));
+    struct pollfd pfd = { .fd = s, .events = POLLIN };
+    for (int i = 0; i < 10 && poll(&pfd, 1, 200) > 0; i++) {
+        struct qrtr_ctrl_pkt rx;
+        ssize_t n = recv(s, &rx, sizeof(rx), 0);
+        if (n < (ssize_t)sizeof(rx)) break;
+        if (rx.cmd == 4 && rx.server.service == service && rx.server.node != 0) {
+            *out_node = rx.server.node;
+            *out_port = rx.server.port;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int dms_set_mode(int s, uint32_t node, uint32_t port, uint8_t mode, uint16_t txn) {
+    uint8_t pl[4] = { 0x01, 0x01, 0x00, mode };
+    uint8_t pkt[16];
+    struct dms_qmi_hdr h = { .type = 0, .txn_id = txn, .msg_id = 0x002E, .len = sizeof(pl) };
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), pl, sizeof(pl));
+    struct sockaddr_qrtr dst = { .sq_family = AF_QIPCRTR, .sq_node = node, .sq_port = port };
+    sendto(s, pkt, sizeof(h) + sizeof(pl), 0, (struct sockaddr *)&dst, sizeof(dst));
+    struct pollfd pfd = { .fd = s, .events = POLLIN };
+    for (int i = 0; i < 10 && poll(&pfd, 1, 200) > 0; i++) {
+        uint8_t rx[256];
+        ssize_t n = recv(s, rx, sizeof(rx), 0);
+        if (n < (ssize_t)sizeof(struct dms_qmi_hdr)) continue;
+        struct dms_qmi_hdr *rh = (struct dms_qmi_hdr *)rx;
+        if (rh->type == 2 && rh->msg_id == 0x002E && rh->txn_id == txn) {
+            /* result TLV 0x02 len 4: result(2) + error(2) */
+            if (rh->len >= 7 && rx[sizeof(*rh)] == 0x02 && rx[sizeof(*rh) + 4] == 0x00 && rx[sizeof(*rh) + 5] == 0x00)
+                return 0;
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static int dms_get_mode(int s, uint32_t node, uint32_t port, uint16_t txn) {
+    uint8_t pkt[16];
+    struct dms_qmi_hdr h = { .type = 0, .txn_id = txn, .msg_id = 0x002D, .len = 0 };
+    memcpy(pkt, &h, sizeof(h));
+    struct sockaddr_qrtr dst = { .sq_family = AF_QIPCRTR, .sq_node = node, .sq_port = port };
+    sendto(s, pkt, sizeof(h), 0, (struct sockaddr *)&dst, sizeof(dst));
+    struct pollfd pfd = { .fd = s, .events = POLLIN };
+    for (int i = 0; i < 10 && poll(&pfd, 1, 200) > 0; i++) {
+        uint8_t rx[256];
+        ssize_t n = recv(s, rx, sizeof(rx), 0);
+        if (n < (ssize_t)sizeof(struct dms_qmi_hdr)) continue;
+        struct dms_qmi_hdr *rh = (struct dms_qmi_hdr *)rx;
+        if (rh->type == 2 && rh->msg_id == 0x002D && rh->txn_id == txn) {
+            for (uint16_t off = 0; off + 3 <= rh->len; ) {
+                uint8_t t = rx[sizeof(*rh) + off];
+                uint16_t l = (uint16_t)(rx[sizeof(*rh) + off + 1] | (rx[sizeof(*rh) + off + 2] << 8));
+                if (off + 3 + l > rh->len) break;
+                if (t == 0x01 && l == 1) return rx[sizeof(*rh) + off + 3];
+                off += 3 + l;
+            }
+            return -2;
+        }
+    }
+    return -1;
+}
+
+static void *dms_online_thread(void *arg) {
+    (void)arg;
+    for (int attempt = 0; attempt < 120; attempt++) {
+        usleep(1000000);
+        int s = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+        if (s < 0) continue;
+        uint32_t node = 0, port = 0;
+        if (dms_find_service(s, 0x02, &node, &port) != 0) {
+            close(s);
+            continue;
+        }
+        int rc = dms_set_mode(s, node, port, 0x00, 0x1234);
+        int mode = dms_get_mode(s, node, port, 0x1235);
+        close(s);
+        if (rc == 0) {
+            printf("[DMS] SET_OPERATING_MODE(ONLINE) OK, mode=0x%x (node=%u port=%u, attempt %d)\n",
+                   mode, node, port, attempt + 1);
+            fflush(stdout);
+            return NULL;
+        }
+        if ((attempt % 5) == 0) {
+            printf("[DMS] attempt %d: set ONLINE failed (mode=0x%x), retrying...\n", attempt + 1, mode);
+            fflush(stdout);
+        }
+    }
+    printf("[DMS] gave up bringing DMS ONLINE after retries\n");
+    fflush(stdout);
+    return NULL;
+}
+
 static volatile int g_subsys_fd = -1;
 
 static void *subsys_open_thread(void *arg) {
@@ -565,7 +678,65 @@ static void *efs_sync_thread(void *arg) {
             struct sahara_hdr d = { .cmd = SAHARA_DONE_ID, .len = sizeof(d) };
             write_all(fd, &d, sizeof(d));
         } else if (cmd == 0x09 || cmd == 0x10) {
-            /* EFS sync upload (MEMORY_DEBUG format) -> acknowledge with RESET */
+            /* EFS sync upload (MEMORY_DEBUG): MUST read table + all entries before sending RESET,
+             * otherwise SDX55M remotefs_sahara.c:850 asserts SAHARA_END_OF_IMG_TRANSFER! */
+            int is64 = (cmd == 0x10);
+            uint64_t taddr = is64 ? *(uint64_t *)(rx + 8) : *(uint32_t *)(rx + 8);
+            uint64_t tlen  = is64 ? *(uint64_t *)(rx + 16) : *(uint32_t *)(rx + 12);
+            printf("[EFS] EFS SYNC MEM_DEBUG is64=%d table=0x%llx len=%llu\n",
+                   is64, (unsigned long long)taddr, (unsigned long long)tlen);
+            fflush(stdout);
+            if (tlen > 0 && tlen <= 65536) {
+                if (is64) {
+                    struct __attribute__((packed)) { uint32_t c, l; uint64_t a, s; } rq = { 0x11, 24, taddr, tlen };
+                    write_all(fd, &rq, sizeof(rq));
+                } else {
+                    struct __attribute__((packed)) { uint32_t c, l, a, s; } rq = { 0x0a, 16, (uint32_t)taddr, (uint32_t)tlen };
+                    write_all(fd, &rq, sizeof(rq));
+                }
+                uint8_t *tbl = malloc((size_t)tlen);
+                size_t got = 0;
+                while (tbl && got < tlen) {
+                    ssize_t rn = read(fd, tbl + got, (size_t)(tlen - got));
+                    if (rn <= 0) break;
+                    got += (size_t)rn;
+                }
+                size_t esz = is64 ? 64 : 52;
+                size_t cnt = got / esz;
+                uint8_t *sink = malloc(65536);
+                for (size_t i = 0; i < cnt && sink; i++) {
+                    uint64_t base = is64 ? *(uint64_t *)(tbl + i * esz + 8) : *(uint32_t *)(tbl + i * esz + 4);
+                    uint64_t elen = is64 ? *(uint64_t *)(tbl + i * esz + 16) : *(uint32_t *)(tbl + i * esz + 8);
+                    const char *fn = (const char *)(tbl + i * esz + (is64 ? 44 : 32));
+                    printf("[EFS]   sync entry[%zu] base=0x%llx len=%llu file=%.20s\n",
+                           i, (unsigned long long)base, (unsigned long long)elen, fn);
+                    fflush(stdout);
+                    /* Drain entry in <=64KB chunks (read-only: discard to RAM, never touch UFS) */
+                    uint64_t rem = elen, cur = base;
+                    while (rem > 0) {
+                        uint64_t chunk = (rem > 65536) ? 65536 : rem;
+                        if (is64) {
+                            struct __attribute__((packed)) { uint32_t c, l; uint64_t a, s; } rq = { 0x11, 24, cur, chunk };
+                            write_all(fd, &rq, sizeof(rq));
+                        } else {
+                            struct __attribute__((packed)) { uint32_t c, l, a, s; } rq = { 0x0a, 16, (uint32_t)cur, (uint32_t)chunk };
+                            write_all(fd, &rq, sizeof(rq));
+                        }
+                        size_t cg = 0;
+                        while (cg < chunk) {
+                            ssize_t rn = read(fd, sink, (size_t)(chunk - cg));
+                            if (rn <= 0) break;
+                            cg += (size_t)rn;
+                        }
+                        cur += chunk;
+                        rem -= chunk;
+                    }
+                }
+                free(sink);
+                free(tbl);
+            }
+            printf("[EFS] EFS SYNC drained -> sending SAHARA_RESET (0x07)\n");
+            fflush(stdout);
             struct sahara_hdr rst = { .cmd = 0x07, .len = sizeof(rst) };
             write_all(fd, &rst, sizeof(rst));
         }
@@ -691,6 +862,8 @@ int main(int argc, char **argv) {
         if (argc > 1 && strcmp(argv[1], "--daemon") == 0) {
             printf("Staying alive to hold /dev/subsys_esoc0 open...\n");
             fflush(stdout);
+            pthread_t dth;
+            pthread_create(&dth, NULL, dms_online_thread, NULL);
             while (1) sleep(3600);
         }
     } else {
