@@ -85,6 +85,10 @@ echo "[psyche-desktop] Starting audio_host (Audio HDI) + battery_hdi (Battery HD
 $P set psyche.debug.start.audiohost true
 $P set psyche.debug.start.battery true
 $P set psyche.debug.start.useriam_hdi true
+if [ -x /compat/bin/psyche_sdx55_boot ] && [ -f /compat/firmware/sdx55m/sbl1.mbn ]; then
+  echo "[psyche-desktop] Starting SDX55M modem daemon (real hardware GPS/GNSS via QMI_LOC)..."
+  /compat/bin/psyche_sdx55_boot --daemon > /data/local/tmp/sdx55_boot.log 2>&1 &
+fi
 $B sleep 2
 
 echo "[psyche-desktop] Starting uideps (memmgr, time, pasteboard, msdp, ime, locationhub, media, av, i18n) + core services..."
