@@ -13,7 +13,7 @@
     {
       "name": 1127,
       "libpath": "libdhcp_server.z.so",
-      "run-on-create": false,
+      "run-on-create": true,
       "auto-restart": true,
       "distributed": false,
       "dump-level": 1,
@@ -35,7 +35,7 @@
     {
       "name": 1121,
       "libpath": "libwifi_hotspot_ability.z.so",
-      "run-on-create": false,
+      "run-on-create": true,
       "auto-restart": true,
       "distributed": false,
       "dump-level": 1,
@@ -48,7 +48,7 @@
     {
       "name": 1123,
       "libpath": "libwifi_p2p_ability.z.so",
-      "run-on-create": false,
+      "run-on-create": true,
       "auto-restart": true,
       "distributed": false,
       "dump-level": 1,
@@ -66,19 +66,11 @@
     {
       "name": 1125,
       "libpath": "libwifi_hml_ability.z.so",
-      "run-on-create": false,
+      "run-on-create": true,
       "auto-restart": true,
       "distributed": false,
       "dump-level": 1,
-      "min_hdi_proxy_version": [],
-      "start-on-demand": {
-        "commonevent": [
-          {
-            "name": "usual.event.wifi.POWER_STATE",
-            "value": "3"
-          }
-        ]
-      }
+      "min_hdi_proxy_version": []
     }
   ]
 }

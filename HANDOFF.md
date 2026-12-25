@@ -68,6 +68,18 @@ This document provides complete, verified context so another AI agent can immedi
   - `tools/psyche_installs_shim.c` (compiled into `libsheng_el5_unavailable.so`, preloaded into `installs`) fixes Linux 4.19 missing `SYS_faccessat2` (`faccessat(..., AT_SYMLINK_NOFOLLOW)` -> `EINVAL`, which previously caused `code:9568356 installd rename dir failed` on all apps with `resources/resfile/`).
   - **27/27** official pre-signed apps in `/preload/app/` installed with 0 failures (`/data` has ~40 GB free).
   - Official wireless `hdcd` listening on `10.130.156.74:5555` (`TcpTestSucceeded = True`).
+- **Bluetooth (QCA6390) — FIXED 2026-12-24**:
+  - Settings toggle turns ON, adapter scans, BR discovery results arrive (`BR OnDiscoveryResult`, btsnoop grows).
+  - Requires **4 pieces** now in place at cold boot (all in `release-stage3/compat` and live `/compat` on sda37):
+    1. `psyche_bt_bridge` (fixed binary, `tools/psyche_qca6390_bt_bridge.c`) — idle non-blocking UART reads (`EAGAIN`) now poll+wait instead of treating as disconnect (this bug made the bridge `shutdown()` the socket right after init → HDI `write failed err` → switch bounced).
+    2. `psyche_bluetooth_hdi` (`native_bt_hdi_publisher_v136 --serve`) — uid `blue_host` (3021).
+    3. `bluetooth_service` (SA:1130) — starts after HDI is published (via `psyche.debug.start.bluetooth` job).
+    4. **`fusion_connectivity_manager_ext` (FCM, SA:1191)** — HarmonyOS 7 Settings toggles Bluetooth through `FcmFwk` → SA 1191, NOT directly through SA 1130. Without it Settings logs `FcmFwk: GetRemoteProxy failed is nullptr` / `FusionBluetoothSwitchController enable or disable failed` and the switch bounces before bluetooth_service is ever called.
+  - Boot-time prep required (now in `psyche-start-desktop.sh`): dirs `/data/vendor/bluetooth` (3021:1002 0770, `btmac.txt` = `92:63:50:82:58:12` 0660), `/data/log/bt` (1002), `/data/service/el1/public/fcm` (7035 0700), `/data/service/el2/public/bluetooth` (1002 0770), param `vendor.setup_mpxx_dir_mode=success`.
+  - `psyche-init.cfg` job `param:psyche-bluetooth-start` starts bridge → HDI → bluetooth_service → `fusion_connectivity_manager_ext` and creates the fcm dir.
+  - BT BD_ADDR is synthetic (NVM tag 2 was zero): `92:63:50:82:58:12` (matches `btmac.txt`). Real persist `.bt_nv.bin` was not read (`/dev/sdf7` here is not ext4 — partition layout differs from sheng).
+  - `softbus_server` is NOT started yet (not needed for BT toggle/scan; can be added later for DSoftBus features if needed).
+  - Pure-C rebuild fallback when WSL is blocked: Zig at `.workbuddy/tmp/zig-windows-x86_64-0.13.0/zig.exe` → `zig cc -target aarch64-linux-musl -O2 -static -pthread <src.c> -o <out>` (static musl runs on the 4.19 kernel).
 - **Pure-Software HUKS (`SA:3510`)**:
   - Built from `/root/hmos-deps/source/security_huks` + `drivers_peripheral/huks/hdi_service` (`/root/huks-build/build_huks2.py` + `hks_psyche_glue.c`), bind-mounted at `/vendor/lib64/passthrough/libhuks_hdi_service_1.2.z.so` -> `libhuks_engine_core_standard.z.so`.
   - Cold-boots cleanly (`NATIVE_SA_READY id=3510`) and unblocked AppGallery app browsing!
@@ -76,31 +88,22 @@ This document provides complete, verified context so another AI agent can immedi
 
 ## 4. Priority Follow-Up Work & Exact Debugging Playbooks
 
-### Task 1 (Highest Priority): Fix Bluetooth UI Toggle & Scanning (`蓝牙点不开`)
-**What already works**:
-- Genuine QCA6390 BT firmware extracted read-only from `bluetooth_a` (`sde6`) to `/compat/firmware/qca/{htbtfw10.tlv,htbtfw20.tlv,htnv10.bin,htnv20.bin}`.
-- `tools/psyche_qca6390_bt_bridge.c` (`--probe`) **PASSED 100% on hardware**:
-  - Powers on via `/dev/btpower` (`BT_CMD_PWR_CTRL = 0xbfad`, do NOT mix with `rfkill0` or GPIO returns `-EBUSY`).
-  - Votes GENI UART clock via `ioctl(fd, 0x544D)` (`TIOCPMGET`).
-  - Switches to 3 Mbps (`QCA_BAUDRATE_3000000 = 0x0E`), streams `htbtfw20.tlv` + `htnv20.bin` (with Tag 17 byte 1 patched from `0x11` -> `0x0E`, IBS disabled, Tag 2 BD_ADDR patched), passes `HCI_Reset OK`.
-- All 3 daemons are running on cold boot:
-  - `/compat/bin/psyche_bt_bridge` (listening on `/dev/unix/socket/sheng.bt.h4`)
-  - `/compat/bin/native_bt_hdi_publisher_v136 --serve` (`BT_HDI_ORIGINAL_STUB_PUBLISH_RC=0`)
-  - `bluetooth_service` (`SA:1130 READY`, `/compat/etc/bluetooth_service_v136.json`)
+### Task 1 (DONE ✅ 2026-12-24): Bluetooth UI Toggle & Scanning (`蓝牙点不开`) — FIXED
+**Verified on hardware cold boot**: Settings switch turns ON, adapter enters discoverable/scanning, HCI discovery results arrive, btsnoop grows; a second cold boot preserved the fix.
 
-**Why the UI toggle likely failed (check in this exact order)**:
-1. **Startup Ordering Bug (Most Likely)**:
-   - On cold boot, `bluetooth_service` (`pid 2256`) was started early by `samgr` on-demand, **before** `psyche_bluetooth_hdi` (`pid 6285`) registered `hci_interface_service`!
-   - **Test first**: Kill & restart `bluetooth_service` AFTER `psyche_bluetooth_hdi` is running, then ask user to toggle Bluetooth while capturing `hilog -x | grep -iE 'bt_|bluetooth|hci|bt_vendor|1130'`.
-   - **Fix**: Start `psyche_bt_bridge` and `psyche_bluetooth_hdi` *earlier* in `psyche-start-desktop.sh` (right after `hdf_devmgr` is ready, BEFORE `foundation`/`sceneboard` trigger on-demand `bluetooth_service`), and verify `mount | grep libbt_vendor.z.so` is bound!
-2. **Check Socket Peer UID Check in `bluetooth_vendor_v136.cpp` / `psyche_bt_bridge`**:
-   - `psyche_bluetooth_hdi` runs as `uid=blue_host (3021)` — verify `/dev/unix/socket/sheng.bt.h4` is connectable by `uid=3021` (and SELinux permissive doesn't block). Check if `psyche_bt_bridge` stdout logged `Client connected` when toggling BT!
-3. **Check `sheng` Reference Bluetooth Bring-Up**:
-   - Inspect `vendor-ref/anyhmos_xiaomi_sheng/runtime/compat/bluetooth-v136/start-bluetooth-v136.sh` and `analysis/bluetooth-v139-verification.json` for any required `param set` values (e.g., `persist.bluetooth.switch_enable`, MAC identity file, or `softbus_server`).
+**Two root causes fixed**:
+1. **Bridge closed the session immediately after init**: `/dev/ttyHS0` is opened `O_NONBLOCK`, so `uart_to_sock_thread` → `read_h4_packet()` got `EAGAIN` on an idle UART, returned `-1`, and `shutdown()` the Unix socket. HDI then failed its first `SendHciPacket` (`write failed err`, `hci_transmit fail`), leaving a `read fd readLen = 0` spin loop in the HDI publisher that flooded hilog (~6 MB/s) and made the switch bounce.
+   - Fixed in `tools/psyche_qca6390_bt_bridge.c`: on `EAGAIN/EWOULDBLOCK` poll(fd, POLLIN, 1000) and retry (also checks `g_stop`).
+   - Rebuilt as static aarch64-musl (`psyche_bt_bridge`, md5 `6520a8206f5efb70736152dd281da220`), deployed to `/compat/bin/psyche_bt_bridge` and `release-stage3/compat/bin/psyche_bt_bridge` (old binary kept on device as `psyche_bt_bridge.orig`).
+2. **Missing FusionConnectivityManager service (SA:1191)**: HarmonyOS 7 Settings toggles BT through `FcmFwk` → `fusion_connectivity_manager_ext` (SA 1191), not directly SA 1130. The service was never defined in `psyche-init.cfg`, so Settings logged `FcmFwk: GetRemoteProxy failed is nullptr` / `FusionBluetoothSwitchController enable or disable failed` and bounced before `bluetooth_service` was called.
+   - Added `fusion_connectivity_manager_ext` service definition (from sheng reference) to `psyche-init.cfg` (both `release-stage3/compat/etc/` and `compat/etc/`), plus `mkdir /data/service/el1/public/fcm 0700 fusion_connectivity_manager_ext fusion_connectivity_manager_ext` and `start fusion_connectivity_manager_ext` in the `param:psyche-bluetooth-start` job.
+   - Boot-time dirs/MAC/param prep added to `psyche-start-desktop.sh` (both copies).
+
+**Caveat / follow-up if touching BT again**: `psyche-init.cfg` is installed at boot by `autorun.sh` to `$ROOT/system/etc/init.cfg`, so config changes need a `reboot_bl` + `fastboot boot` cycle. The bridge is a static aarch64-musl binary (pure Linux syscalls: pthread/termios/poll), no OHOS libs. `softbus_server` is still not started (not required for BT).
 
 ---
 
-### Task 2 (User's Main Goal): AppGallery App Install / Update (`应用市场能够刷出应用，但是不能够安装`)
+### Task 2 (Now Highest Priority): AppGallery App Install / Update (`应用市场能够刷出应用，但是不能够安装`)
 **What already works**:
 - Pure-software HUKS (`SA:3510`) unblocked AppGallery startup and app list browsing.
 

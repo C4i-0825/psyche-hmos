@@ -170,6 +170,11 @@ if [ -f "$COMPAT/etc/psyche-init.cfg" ]; then
   /bin/busybox chmod 0644 "$ROOT/system/etc/init.cfg"
   log "Installed psyche-init.cfg -> /system/etc/init.cfg"
 fi
+if [ -f "$COMPAT/etc/psyche-hicar.cfg" ]; then
+  /bin/busybox cp -f "$COMPAT/etc/psyche-hicar.cfg" "$ROOT/system/etc/init/psyche-hicar.cfg"
+  /bin/busybox chmod 0644 "$ROOT/system/etc/init/psyche-hicar.cfg"
+  log "Installed psyche-hicar.cfg -> /system/etc/init/psyche-hicar.cfg"
+fi
 
 if [ -f "$COMPAT/etc/hdf_default.hcb" ]; then
   /bin/busybox mkdir -p "$ROOT/system/etc/hdfconfig" "$ROOT/chip_prod/etc/hdfconfig"
@@ -276,6 +281,14 @@ fi
 if [ -f "$COMPAT/lib64/libbt_vendor.z.so" ] && [ -f "$ROOT/vendor/lib64/libbt_vendor.z.so" ]; then
   /bin/busybox mount --bind "$COMPAT/lib64/libbt_vendor.z.so" "$ROOT/vendor/lib64/libbt_vendor.z.so" 2>>"$LOG" \
     && log "Bound libbt_vendor.z.so (QCA6390 H4 bridge adapter) OK"
+fi
+if [ -f "$COMPAT/lib64/libavc_encoder.z.so" ] && [ -f "$ROOT/system/lib64/libavc_encoder.z.so" ]; then
+  /bin/busybox mount --bind "$COMPAT/lib64/libavc_encoder.z.so" "$ROOT/system/lib64/libavc_encoder.z.so" 2>>"$LOG" \
+    && log "Bound patched libavc_encoder.z.so (4096x4096 HiCar cap) OK"
+fi
+if [ -f "$COMPAT/lib64/libdm.z.so" ] && [ -f "$ROOT/system/lib64/libdm.z.so" ]; then
+  /bin/busybox mount --bind "$COMPAT/lib64/libdm.z.so" "$ROOT/system/lib64/libdm.z.so" 2>>"$LOG" \
+    && log "Bound patched libdm.z.so (DPI >640 clamped to 360 for HiCar) OK"
 fi
 
 # 10. Bind-mount patched libvulkan.so (/compat/etc ICD search) + Mesa Turnip ICD over Kirin v500 ICD

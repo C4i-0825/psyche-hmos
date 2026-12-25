@@ -156,6 +156,15 @@ if [ -d /data/service/el1/public/cert_manager_service ]; then
   $B chown -R 3515:3515 /data/service/el1/public/cert_manager_service 2>/dev/null || true
 fi
 $P set psyche.debug.start.web true
+$B sleep 2
+echo "[psyche-desktop] Starting DCM (SA:65866) + HuaweiID (SA:65926)..."
+$B mkdir -p /data/service/el1/public/device_cert_manager_server /data/service/el1/public/huaweiid 2>/dev/null || true
+$B chown 3562:3562 /data/service/el1/public/device_cert_manager_server 2>/dev/null || true
+$B chmod 0700 /data/service/el1/public/device_cert_manager_server 2>/dev/null || true
+$B chown 7008:7008 /data/service/el1/public/huaweiid 2>/dev/null || true
+$B chmod 0710 /data/service/el1/public/huaweiid 2>/dev/null || true
+$P set psyche.debug.start.dcm true 2>/dev/null || true
+$P set psyche.debug.start.huaweiid true 2>/dev/null || true
 if [ -f /compat/firmware/aw8697_haptic.bin ] && [ -w /sys/devices/platform/soc/a8c000.i2c/i2c-2/2-005a/ram_update ]; then
   echo 1 > /sys/devices/platform/soc/a8c000.i2c/i2c-2/2-005a/ram_update 2>/dev/null || true
 fi
@@ -164,12 +173,46 @@ $B sleep 2
 $P set psyche.debug.start.vibrator true
 $P set bootevent.boot.completed true
 $B sleep 2
+echo "[psyche-desktop] Preparing Bluetooth identity/dirs/mpxx parameter..."
+$B mkdir -p /data/vendor/bluetooth /data/log/bt /data/service/el2/public/bluetooth /data/service/el1/public/fcm 2>/dev/null || true
+$B chown 1002:1002 /data/log/bt /data/service/el2/public/bluetooth 2>/dev/null || true
+$B chmod 0770 /data/service/el2/public/bluetooth 2>/dev/null || true
+$B chown 7035:7035 /data/service/el1/public/fcm 2>/dev/null || true
+$B chmod 0700 /data/service/el1/public/fcm 2>/dev/null || true
+$B chown 3021:1002 /data/vendor/bluetooth 2>/dev/null || true
+$B chmod 0770 /data/vendor/bluetooth 2>/dev/null || true
+if [ ! -s /data/vendor/bluetooth/btmac.txt ]; then
+  echo "92:63:50:82:58:12" > /data/vendor/bluetooth/btmac.txt
+  $B chown 3021:1002 /data/vendor/bluetooth/btmac.txt 2>/dev/null || true
+  $B chmod 0660 /data/vendor/bluetooth/btmac.txt 2>/dev/null || true
+fi
+$P set vendor.setup_mpxx_dir_mode success 2>/dev/null || true
+
 echo "[psyche-desktop] Starting wireless hdcd (TCP port 5555) + QCA6390 Bluetooth (SA:1130)..."
 $P set psyche.debug.start.hdcd true
 : > /data/local/tmp/sheng-bluetooth-hdi.txt
 $B chmod 0666 /data/local/tmp/sheng-bluetooth-hdi.txt
 $P set psyche.debug.start.bluetooth true
+$B sleep 2
+echo "[psyche-desktop] Starting HiCar stack (chba0 dummy, softbus_server, deviceauth, car_distributed_engine, dmsdp, cast_engine, sharing)..."
+$B chmod 1777 /data/local/tmp 2>/dev/null || true
+ip link add chba0 type dummy 2>/dev/null || true
+ip link set chba0 address fe:00:c3:42:cc:e7 2>/dev/null || true
+ip link set chba0 up 2>/dev/null || true
+$P set psyche.debug.start.hicar true
+$B sleep 3
+if ! /compat/bin/native_sa_check 4802 >/dev/null 2>&1; then
+  $B kill $($B pidof device_manager 2>/dev/null) 2>/dev/null || true
+  $B sleep 1
+  $P set psyche.debug.start.devmgr false 2>/dev/null || true
+  $P set psyche.debug.start.devmgr true 2>/dev/null || true
+fi
 $B sleep 1
+echo "[psyche-desktop] Starting CollaborationFwk + deviceprofile + usb_service..."
+$P set psyche.debug.start.collab true
+$B sleep 2
+# Refresh IME process after SceneBoard is up so softKeyboard1 binds a valid WMS session
+$B kill $($B pidof com.huawei.hmos.inputmethod:inputMethod 2>/dev/null) 2>/dev/null || true
 
 echo "[psyche-desktop] Capturing live framebuffer snapshot..."
 $P set psyche.debug.start.capture true

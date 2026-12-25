@@ -402,10 +402,19 @@ static int read_h4_packet(int fd, uint8_t *pkt, size_t max_len, int is_uart)
 {
     uint8_t type = 0;
     for (;;) {
+        if (g_stop) return -1;
         ssize_t r = read(fd, &type, 1);
         if (r == 0) return -1;
         if (r < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                /* /dev/ttyHS0 is opened O_NONBLOCK: idle UART reads return EAGAIN.
+                 * Wait for the next byte instead of treating it as a disconnect. */
+                struct pollfd pfd = { fd, POLLIN, 0 };
+                int pr = poll(&pfd, 1, 1000);
+                if (pr < 0 && errno != EINTR) return -1;
+                continue;
+            }
             return -1;
         }
         if (is_uart) {
