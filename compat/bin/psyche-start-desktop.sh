@@ -3,6 +3,9 @@
 # Includes locationhub + media_service + av_session + av_codec + powermgr + anti-freeze SA libs
 B=/compat/bin/busybox
 P=/system/bin/param
+tlog() { echo "[$($B cut -d' ' -f1 /proc/uptime)] $*" >> /data/local/tmp/psyche-desktop.log; }
+rm -f /data/local/tmp/psyche-desktop.log
+tlog "start"
 
 echo "[psyche-desktop] Holding USB wakelock so COM6 ttyGS0 stays responsive across screen off/on..."
 echo psyche_usb > /sys/power/wake_lock 2>/dev/null || true
@@ -118,14 +121,14 @@ while [ "$i" -lt 15 ]; do
   i=$((i+1)); $B sleep 1
 done
 
-echo "[psyche-desktop] Waiting for media_service (SA:3002) + av_codec_service (SA:3011) before bootanimation..."
+echo "[psyche-desktop] Waiting for media_service (SA:3002) + av_codec_service (SA:3011)..."
 i=0
 while [ "$i" -lt 10 ]; do
   /compat/bin/native_sa_check 3002 >/dev/null 2>&1 && /compat/bin/native_sa_check 3011 >/dev/null 2>&1 && break
   i=$((i+1)); $B sleep 1
 done
 
-echo "[psyche-desktop] Waking logical display & starting HarmonyOS bootanimation..."
+echo "[psyche-desktop] Waking logical display for early UI bring-up..."
 $P set psyche.debug.display.wake true
 # Wait until DSI actually leaves DPMS Off: starting bootanimation while the panel is
 # still off makes it exit before drawing a frame (observed 2026-12-26 cold boot).
@@ -136,13 +139,11 @@ while [ "$i" -lt 16 ]; do
   i=$((i+1)); $B usleep 500000
 done
 echo 1600 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
-# dpms becomes "On" ~0.2s before the kernel actually commits dsi_display_set_mode;
-# give the display path a moment so the first bootanimation start does not die early.
-$B usleep 1500000
-$P set psyche.debug.start.bootanim true
-# If it died immediately, a desktop-ready retry below will start it again.
-$B usleep 1000000
-$B pidof bootanimation >/dev/null 2>&1 || $P set psyche.debug.start.bootanim false
+tlog "early display wake requested"
+# NOTE: bootanimation is NOT started here. On cold boot the panel/DSI is not truly
+# scanning out yet at this point (frames play invisibly and the video ends on a black
+# holding surface). It is started once at the desktop+audio-ready point below, which
+# is verified visible on real hardware, then stopped after the full 8.02s video.
 
 if [ -e /sys/kernel/cnss/fs_ready ]; then
   echo "[psyche-desktop] Waiting for QCA6390 wlan0 netdev (up to 22s)..."
@@ -193,21 +194,27 @@ while [ "$i" -lt 10 ]; do
   i=$((i+1)); $B usleep 300000
 done
 
-# Desktop + audio are ready now: this is the proven-working point for bootanimation
-# (manual param set works here). If the early start at boot did not survive, play it now.
-if ! $B pidof bootanimation >/dev/null 2>&1; then
-  $P set psyche.debug.start.bootanim false
-  $B usleep 300000
-  $P set psyche.debug.start.bootanim true
-  i=0
-  while [ "$i" -lt 10 ]; do
-    $B usleep 400000
-    $B pidof bootanimation >/dev/null 2>&1 && break
-    i=$((i+1))
-  done
-  $B sleep 4
+# Desktop + audio are ready and the panel is genuinely awake: this is the verified-visible
+# point for bootanimation. The video is 8.02s; after it ends naturally bootanimation keeps
+# a black fullscreen surface alive, so we stop it explicitly just before the end to fall
+# straight back to the lockscreen/desktop.
+tlog "wms=$wms lck=$lck dpms=$($B cat /sys/class/drm/card0-DSI-1/dpms 2>/dev/null) bl=$($B cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null)"
+$P set psyche.debug.start.bootanim false
+$B usleep 300000
+$P set psyche.debug.start.bootanim true
+i=0
+while [ "$i" -lt 25 ]; do
+  $B pidof bootanimation >/dev/null 2>&1 && break
+  i=$((i+1)); $B usleep 100000
+done
+tlog "bootanim started after ${i}00ms"
+if $B pidof bootanimation >/dev/null 2>&1; then
+  $B sleep 7
+  $B usleep 700000
 fi
 $P set psyche.debug.start.bootanim false
+$B sleep 1
+tlog "bootanim stopped dpms=$($B cat /sys/class/drm/card0-DSI-1/dpms 2>/dev/null) bl=$($B cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null)"
 if [ -d /data/service/el1/public/cert_manager_service ]; then
   $B chown -R 3515:3515 /data/service/el1/public/cert_manager_service 2>/dev/null || true
 fi
