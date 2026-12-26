@@ -7,7 +7,10 @@
  */
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -15,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -117,7 +122,9 @@ struct __attribute__((packed)) qmi_hdr {
 #define QMI_LOC_EVENT_GNSS_SV_INFO       0x0025
 #define QMI_LOC_EVENT_NMEA               0x0026
 #define QMI_LOC_EVENT_ENGINE_STATE       0x002B
+#define QMI_LOC_INJECT_PRED_ORBITS_REQ   0x0034
 #define QMI_LOC_INJECT_UTC_TIME_REQ      0x0038
+#define QMI_LOC_INJECT_POSITION_REQ      0x0039
 #define QMI_LOC_SET_ENGINE_LOCK_REQ      0x003A
 #define QMI_LOC_SET_NMEA_TYPES_REQ       0x003E
 #define QMI_LOC_SET_OPERATION_MODE_REQ   0x004A
@@ -129,7 +136,13 @@ struct __attribute__((packed)) qmi_hdr {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static GnssBasicCallbackIfaces g_cb;
 static int g_enabled = 0;
-static int g_running = 0;
+static int g_running = 0;       /* QMI_LOC engine is actively started */
+static int g_client_active = 0; /* HDI client wants callbacks */
+static time_t g_linger_until = 0;
+static int g_utc_injected = 0;
+static int g_pos_injected = 0;
+static GnssLocation g_last_fix;
+static time_t g_last_fix_ts = 0;
 static int g_qrtr_fd = -1;
 static uint32_t g_loc_node = 0;
 static uint32_t g_loc_port = 0;
@@ -143,6 +156,11 @@ static void klog(const char *msg) {
     if (f) {
         fprintf(f, "psyche_gnss: %s\n", msg);
         fclose(f);
+    }
+    FILE *lf = fopen("/data/local/tmp/gnss_adapter.log", "a");
+    if (lf) {
+        fprintf(lf, "%lld %s\n", (long long)time(NULL), msg);
+        fclose(lf);
     }
     fprintf(stderr, "psyche_gnss: %s\n", msg);
 }
@@ -232,19 +250,19 @@ static void handle_position_report(const uint8_t *p, uint16_t len) {
         } else if (t == 0x11 && l == 8) {
             memcpy(&lon, p + off, 8);
             has_lon = 1;
-        } else if (t == 0x13 && l == 4) {
+        } else if (t == 0x12 && l == 4) {
             memcpy(&hacc, p + off, 4);
             validity |= (1u << 4); /* HAS_HORIZONTAL_ACCURACY */
-        } else if (t == 0x15 && l == 4) {
+        } else if (t == 0x18 && l == 4) {
             memcpy(&alt, p + off, 4);
             validity |= (1u << 1); /* HAS_ALTITUDE */
-        } else if (t == 0x17 && l == 4) {
-            memcpy(&vacc, p + off, 4);
-            validity |= (1u << 5); /* HAS_VERTICAL_ACCURACY */
-        } else if (t == 0x18 && l == 4) {
+        } else if (t == 0x1a && l == 4) {
             memcpy(&speed, p + off, 4);
             validity |= (1u << 2); /* HAS_SPEED */
-        } else if (t == 0x1a && l == 4) {
+        } else if (t == 0x1b && l == 4) {
+            memcpy(&vacc, p + off, 4);
+            validity |= (1u << 5); /* HAS_VERTICAL_ACCURACY */
+        } else if (t == 0x1d && l == 4) {
             memcpy(&bearing, p + off, 4);
             validity |= (1u << 3); /* HAS_BEARING */
         } else if (t == 0x22 && l == 8) {
@@ -270,6 +288,8 @@ static void handle_position_report(const uint8_t *p, uint16_t len) {
         loc.timeSinceBoot = now_boottime_ns();
         loc.timeUncertainty = 0;
 
+        g_last_fix = loc;
+        g_last_fix_ts = time(NULL);
         g_fix_count++;
         if (g_fix_count <= 5 || (g_fix_count % 30) == 0) {
             char msg[160];
@@ -277,7 +297,7 @@ static void handle_position_report(const uint8_t *p, uint16_t len) {
                      g_fix_count, lat, lon, alt, hacc);
             klog(msg);
         }
-        if (g_cb.locationUpdate) {
+        if (g_client_active && g_cb.locationUpdate) {
             g_cb.locationUpdate(&loc);
         }
     } else {
@@ -322,7 +342,23 @@ static void *rx_thread_fn(void *arg) {
         }
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
         int pr = poll(&pfd, 1, 250);
-        if (pr <= 0) continue;
+        if (pr <= 0) {
+            /* Check if 90s post-stop linger window expired */
+            if (g_running && !g_client_active && g_linger_until > 0 && time(NULL) >= g_linger_until) {
+                pthread_mutex_lock(&g_lock);
+                if (g_running && !g_client_active && g_qrtr_fd >= 0) {
+                    uint8_t pl[16];
+                    uint8_t sid = 1;
+                    size_t off = append_tlv(pl, 0, 0x01, &sid, 1);
+                    send_qmi(g_qrtr_fd, g_loc_node, g_loc_port, QMI_LOC_STOP_REQ, pl, (uint16_t)off);
+                    g_running = 0;
+                    g_linger_until = 0;
+                    klog("linger expired -> sent QMI_LOC_STOP_REQ");
+                }
+                pthread_mutex_unlock(&g_lock);
+            }
+            continue;
+        }
         ssize_t n = recv(fd, rx, sizeof(rx), 0);
         if (n < (ssize_t)sizeof(struct qmi_hdr)) continue;
         struct qmi_hdr *h = (struct qmi_hdr *)rx;
@@ -332,10 +368,123 @@ static void *rx_thread_fn(void *arg) {
                 handle_position_report(body, h->len);
             } else if (h->msg_id == QMI_LOC_EVENT_NMEA) {
                 handle_nmea_ind(body, h->len);
+            } else if (h->msg_id == QMI_LOC_EVENT_ENGINE_STATE && h->len >= 7) {
+                uint32_t st = 0;
+                memcpy(&st, body + 3, 4);
+                char msg[64];
+                snprintf(msg, sizeof(msg), "ENGINE_STATE=%u (%s)", st, st == 1 ? "ON" : "OFF");
+                klog(msg);
+            } else if (h->msg_id == QMI_LOC_EVENT_GNSS_SV_INFO) {
+                static uint32_t s_sv_cnt = 0;
+                s_sv_cnt++;
+                int sv_n = 0, nz = 0;
+                float max_cn0 = 0.0f;
+                size_t o = 0;
+                while (o + 3 <= h->len) {
+                    uint8_t t = body[o];
+                    uint16_t l; memcpy(&l, body + o + 1, 2);
+                    o += 3;
+                    if (o + l > h->len) break;
+                    if (t == 0x10 && l >= 1) {
+                        sv_n = body[o];
+                        if (sv_n > 0 && l >= (uint16_t)(1 + 28)) {
+                            size_t esz = (size_t)(l - 1) / (size_t)sv_n;
+                            for (int i = 0; i < sv_n && 1 + (size_t)(i + 1) * esz <= l; i++) {
+                                const uint8_t *e = body + o + 1 + (size_t)i * esz;
+                                float snr = 0.0f;
+                                if (esz >= 28) memcpy(&snr, e + 24, 4);
+                                if (snr > 0.1f) { nz++; if (snr > max_cn0) max_cn0 = snr; }
+                            }
+                        }
+                    }
+                    o += l;
+                }
+                if (nz > 0 || s_sv_cnt == 1 || (s_sv_cnt % 15) == 0) {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "SV_INFO #%u visible=%d tracked_cn0=%d max_cn0=%.1f",
+                             s_sv_cnt, sv_n, nz, max_cn0);
+                    klog(msg);
+                }
             }
         }
     }
     return NULL;
+}
+
+static void *inject_coarse_pos_thread(void *arg) {
+    (void)arg;
+    /* Fetch city-level coarse lat/lon via IP solely to assist SDX55M Doppler search (horUnc=25km).
+     * Never reported to HarmonyOS as a location fix! */
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo("ip-api.com", "80", &hints, &res) != 0 || !res) return NULL;
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); return NULL; }
+    struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        close(fd); freeaddrinfo(res); return NULL;
+    }
+    freeaddrinfo(res);
+
+    const char *req = "GET /line/?fields=lat,lon HTTP/1.0\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n";
+    if (send(fd, req, strlen(req), 0) <= 0) { close(fd); return NULL; }
+    char buf[1024];
+    ssize_t n = 0, r;
+    while (n < (ssize_t)sizeof(buf) - 1 && (r = recv(fd, buf + n, sizeof(buf) - 1 - (size_t)n, 0)) > 0) n += r;
+    close(fd);
+    buf[n] = '\0';
+
+    char *body = strstr(buf, "\r\n\r\n");
+    if (!body) return NULL;
+    body += 4;
+    double lat = 0.0, lon = 0.0;
+    if (sscanf(body, "%lf\n%lf", &lat, &lon) != 2) return NULL;
+    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0 || (lat == 0.0 && lon == 0.0)) return NULL;
+
+    int s = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (s < 0) return NULL;
+    uint32_t node = 0, port = 0;
+    if (lookup_qmi_loc(s, &node, &port) == 0) {
+        uint8_t pl[96];
+        size_t off = 0;
+        float hunc = 25000.0f; /* 25 km coarse assistance */
+        uint8_t hconf = 50;
+        uint64_t utc_ms = (uint64_t)now_utc_ms();
+        off = append_tlv(pl, off, 0x10, &lat, 8);
+        off = append_tlv(pl, off, 0x11, &lon, 8);
+        off = append_tlv(pl, off, 0x12, &hunc, 4);
+        off = append_tlv(pl, off, 0x13, &hconf, 1);
+        if (utc_ms > 1700000000000ULL) {
+            off = append_tlv(pl, off, 0x1A, &utc_ms, 8);
+        }
+        send_qmi(s, node, port, QMI_LOC_INJECT_POSITION_REQ, pl, (uint16_t)off);
+        g_pos_injected = 1;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Injected coarse assist pos (%.2f, %.2f, unc=25km) into QMI_LOC", lat, lon);
+        klog(msg);
+    }
+    close(s);
+    return NULL;
+}
+
+static void maybe_inject_utc(int s, uint32_t node, uint32_t port) {
+    if (g_utc_injected || s < 0 || node == 0) return;
+    int64_t utc_ms_signed = now_utc_ms();
+    if (utc_ms_signed > 1700000000000LL) {
+        uint8_t pl[32];
+        uint64_t utc_ms = (uint64_t)utc_ms_signed;
+        uint32_t utc_unc = 5000;
+        size_t off = 0;
+        off = append_tlv(pl, off, 0x01, &utc_ms, 8);
+        off = append_tlv(pl, off, 0x02, &utc_unc, 4);
+        send_qmi(s, node, port, QMI_LOC_INJECT_UTC_TIME_REQ, pl, (uint16_t)off);
+        g_utc_injected = 1;
+        klog("Injected real UTC time into QMI_LOC");
+    }
 }
 
 /* Best-effort QMI_DMS SET_OPERATING_MODE(ONLINE) so the modem RF is enabled. */
@@ -410,36 +559,37 @@ static int ensure_qmi_connected(void) {
     size_t off = append_tlv(pl, 0, 0x01, &mask, 8);
     send_qmi(s, node, port, QMI_LOC_REG_EVENTS_REQ, pl, (uint16_t)off);
 
-    /* Enable all NMEA sentence types */
-    uint32_t nmea_all = 0x0000FFFF;
+    /* Enable all NMEA sentence types (GPS + GLO + BDS + GAL) */
+    uint32_t nmea_all = 0x00FFFFFF;
     off = append_tlv(pl, 0, 0x01, &nmea_all, 4);
     send_qmi(s, node, port, QMI_LOC_SET_NMEA_TYPES_REQ, pl, (uint16_t)off);
+    usleep(150000);
 
     /* Unlock GNSS engine (lockType = 1 = NONE) */
     uint32_t lock_none = 1;
     off = append_tlv(pl, 0, 0x01, &lock_none, 4);
     send_qmi(s, node, port, QMI_LOC_SET_ENGINE_LOCK_REQ, pl, (uint16_t)off);
+    usleep(150000);
 
     /* Standalone operation mode (4) */
     uint32_t op_standalone = 4;
     off = append_tlv(pl, 0, 0x01, &op_standalone, 4);
     send_qmi(s, node, port, QMI_LOC_SET_OPERATION_MODE_REQ, pl, (uint16_t)off);
+    usleep(100000);
 
     /* Inject current UTC time ONLY if wall clock is synced (after 2023; pre-1980 underflows GPS week!) */
-    int64_t utc_ms_signed = now_utc_ms();
-    if (utc_ms_signed > 1700000000000LL) {
-        uint64_t utc_ms = (uint64_t)utc_ms_signed;
-        uint32_t utc_unc = 5000;
-        off = 0;
-        off = append_tlv(pl, off, 0x01, &utc_ms, 8);
-        off = append_tlv(pl, off, 0x02, &utc_unc, 4);
-        send_qmi(s, node, port, QMI_LOC_INJECT_UTC_TIME_REQ, pl, (uint16_t)off);
-    }
+    maybe_inject_utc(s, node, port);
 
     usleep(200000);
 
     g_rx_stop = 0;
     pthread_create(&g_rx_thread, NULL, rx_thread_fn, NULL);
+    if (!g_pos_injected) {
+        pthread_t pt;
+        if (pthread_create(&pt, NULL, inject_coarse_pos_thread, NULL) == 0) {
+            pthread_detach(pt);
+        }
+    }
     return 0;
 }
 
@@ -487,34 +637,44 @@ static int psyche_disable_gnss(void) {
 static int psyche_start_gnss(uint32_t type) {
     (void)type;
     pthread_mutex_lock(&g_lock);
-    klog("startGnss called -> sending QMI_LOC_START_REQ");
+    g_client_active = 1;
+    g_linger_until = 0;
     if (ensure_qmi_connected() == 0) {
-        uint8_t pl[64];
-        size_t off = 0;
-        uint8_t sid = 1;
-        uint32_t rec = 1; /* PERIODIC */
-        uint32_t interval = 1000;
-        off = append_tlv(pl, off, 0x01, &sid, 1);
-        off = append_tlv(pl, off, 0x10, &rec, 4);
-        off = append_tlv(pl, off, 0x13, &interval, 4);
-        send_qmi(g_qrtr_fd, g_loc_node, g_loc_port, QMI_LOC_START_REQ, pl, (uint16_t)off);
-        g_running = 1;
+        maybe_inject_utc(g_qrtr_fd, g_loc_node, g_loc_port);
+        if (!g_running) {
+            klog("startGnss -> sending QMI_LOC_START_REQ");
+            uint8_t pl[64];
+            size_t off = 0;
+            uint8_t sid = 1;
+            uint32_t rec = 1; /* PERIODIC */
+            uint32_t interval = 1000;
+            off = append_tlv(pl, off, 0x01, &sid, 1);
+            off = append_tlv(pl, off, 0x10, &rec, 4);
+            off = append_tlv(pl, off, 0x13, &interval, 4);
+            send_qmi(g_qrtr_fd, g_loc_node, g_loc_port, QMI_LOC_START_REQ, pl, (uint16_t)off);
+            g_running = 1;
+        } else {
+            klog("startGnss -> reusing warm QMI_LOC session (zero tracking loss)");
+        }
     }
+    int deliver_cached = (g_last_fix_ts > 0 && (time(NULL) - g_last_fix_ts) <= 10 && g_cb.locationUpdate != NULL);
+    GnssLocation cached = g_last_fix;
     pthread_mutex_unlock(&g_lock);
+    if (deliver_cached) {
+        g_cb.locationUpdate(&cached);
+    }
     return 0;
 }
 
 static int psyche_stop_gnss(uint32_t type) {
     (void)type;
     pthread_mutex_lock(&g_lock);
-    klog("stopGnss called -> sending QMI_LOC_STOP_REQ");
-    if (g_qrtr_fd >= 0) {
-        uint8_t pl[16];
-        uint8_t sid = 1;
-        size_t off = append_tlv(pl, 0, 0x01, &sid, 1);
-        send_qmi(g_qrtr_fd, g_loc_node, g_loc_port, QMI_LOC_STOP_REQ, pl, (uint16_t)off);
+    g_client_active = 0;
+    if (g_running) {
+        /* Keep SDX55M GNSS tracking warm for 90s so 5s single-shot timeouts don't abort 30s ephemeris decode */
+        g_linger_until = time(NULL) + 90;
+        klog("stopGnss -> lingering QMI_LOC session warm for 90s");
     }
-    g_running = 0;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }

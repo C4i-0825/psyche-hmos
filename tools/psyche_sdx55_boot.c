@@ -608,6 +608,240 @@ static void set_esoc0_restart_related(void) {
     closedir(d);
 }
 
+static void tftp_send_error(int s, const struct sockaddr_qrtr *dst, uint16_t code, const char *msg) {
+    uint8_t pkt[128];
+    pkt[0] = 0; pkt[1] = 5; /* ERROR */
+    pkt[2] = (uint8_t)(code >> 8); pkt[3] = (uint8_t)(code & 0xff);
+    size_t ml = strlen(msg);
+    if (ml > sizeof(pkt) - 5) ml = sizeof(pkt) - 5;
+    memcpy(pkt + 4, msg, ml + 1);
+    sendto(s, pkt, 4 + ml + 1, 0, (const struct sockaddr *)dst, sizeof(*dst));
+}
+
+static int tftp_map_path(const char *req, char *out, size_t outsz, int *is_ro) {
+    *is_ro = 0;
+    if (strstr(req, "..")) return -1;
+    if (strncmp(req, "/readwrite/", 11) == 0) {
+        snprintf(out, outsz, "/compat/firmware/rfs_mdm_mpss/%s", req + 11);
+        return 0;
+    }
+    if (strncmp(req, "/readonly/firmware/image/", 25) == 0) {
+        *is_ro = 1;
+        snprintf(out, outsz, "/compat/firmware/sdx55m/%s", req + 25);
+        return 0;
+    }
+    if (strncmp(req, "/readonly/vendor/firmware_mnt/image/", 36) == 0) {
+        *is_ro = 1;
+        snprintf(out, outsz, "/compat/firmware/sdx55m/%s", req + 36);
+        return 0;
+    }
+    if (strncmp(req, "/readonly/", 10) == 0) {
+        *is_ro = 1;
+        snprintf(out, outsz, "/compat/firmware/sdx55m/%s", req + 10);
+        if (access(out, R_OK) == 0) return 0;
+        snprintf(out, outsz, "/compat/firmware/sdx55m/modem_pr/%s", req + 10);
+        return 0;
+    }
+    if (strncmp(req, "/shared/", 8) == 0) {
+        snprintf(out, outsz, "/compat/firmware/rfs_mdm_mpss/%s", req + 8);
+        return 0;
+    }
+    snprintf(out, outsz, "/compat/firmware/rfs_mdm_mpss/%s", (req[0] == '/') ? (req + 1) : req);
+    return 0;
+}
+
+static void tftp_handle_req(const uint8_t *req, size_t rlen, const struct sockaddr_qrtr *src) {
+    if (rlen < 4) return;
+    uint16_t op = ((uint16_t)req[0] << 8) | req[1];
+    if (op != 1 && op != 2) return;
+    const char *fname = (const char *)(req + 2);
+    size_t pos = 2 + strlen(fname) + 1;
+    if (pos >= rlen) return;
+    const char *mode = (const char *)(req + pos);
+    pos += strlen(mode) + 1;
+
+    size_t blksize = 512;
+    int has_blksize = 0, has_tsize = 0;
+    while (pos < rlen) {
+        const char *k = (const char *)(req + pos);
+        pos += strlen(k) + 1;
+        if (pos >= rlen) break;
+        const char *v = (const char *)(req + pos);
+        pos += strlen(v) + 1;
+        if (strcasecmp(k, "blksize") == 0) {
+            int b = atoi(v);
+            if (b >= 8 && b <= 16384) { blksize = (size_t)b; has_blksize = 1; }
+        } else if (strcasecmp(k, "tsize") == 0) {
+            has_tsize = 1;
+        }
+    }
+
+    int tx = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (tx < 0) return;
+
+    char path[512];
+    int is_ro = 0;
+    if (tftp_map_path(fname, path, sizeof(path), &is_ro) != 0) {
+        tftp_send_error(tx, src, 2, "Access violation");
+        close(tx);
+        return;
+    }
+
+    if (op == 1) { /* RRQ */
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            printf("[TFTP] RRQ %s -> ENOENT (sending ERROR 1)\n", fname);
+            fflush(stdout);
+            tftp_send_error(tx, src, 1, "File not found");
+            close(tx);
+            return;
+        }
+        struct stat st;
+        size_t fsize = (fstat(fd, &st) == 0) ? (size_t)st.st_size : 0;
+        printf("[TFTP] RRQ %s -> %s (%zu B, blksize=%zu)\n", fname, path, fsize, blksize);
+        fflush(stdout);
+
+        struct pollfd pfd = { .fd = tx, .events = POLLIN };
+        uint8_t ack[64];
+        if (has_blksize || has_tsize) {
+            uint8_t oack[256];
+            size_t o = 0;
+            oack[o++] = 0; oack[o++] = 6; /* OACK */
+            if (has_blksize) {
+                o += (size_t)snprintf((char *)oack + o, sizeof(oack) - o, "blksize") + 1;
+                o += (size_t)snprintf((char *)oack + o, sizeof(oack) - o, "%zu", blksize) + 1;
+            }
+            if (has_tsize) {
+                o += (size_t)snprintf((char *)oack + o, sizeof(oack) - o, "tsize") + 1;
+                o += (size_t)snprintf((char *)oack + o, sizeof(oack) - o, "%zu", fsize) + 1;
+            }
+            sendto(tx, oack, o, 0, (const struct sockaddr *)src, sizeof(*src));
+            if (poll(&pfd, 1, 2000) <= 0 || recv(tx, ack, sizeof(ack), 0) < 4) {
+                close(fd); close(tx); return;
+            }
+        }
+        uint8_t *pkt = malloc(4 + blksize);
+        if (pkt) {
+            uint16_t blk = 1;
+            while (1) {
+                ssize_t nr = read(fd, pkt + 4, blksize);
+                if (nr < 0) nr = 0;
+                pkt[0] = 0; pkt[1] = 3; /* DATA */
+                pkt[2] = (uint8_t)(blk >> 8); pkt[3] = (uint8_t)(blk & 0xff);
+                sendto(tx, pkt, (size_t)nr + 4, 0, (const struct sockaddr *)src, sizeof(*src));
+                if (poll(&pfd, 1, 2000) <= 0 || recv(tx, ack, sizeof(ack), 0) < 4) break;
+                if ((size_t)nr < blksize) break;
+                blk++;
+            }
+            free(pkt);
+        }
+        close(fd);
+    } else if (op == 2) { /* WRQ */
+        if (is_ro) {
+            tftp_send_error(tx, src, 2, "Read-only");
+            close(tx);
+            return;
+        }
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            tftp_send_error(tx, src, 2, "Cannot create");
+            close(tx);
+            return;
+        }
+        printf("[TFTP] WRQ %s -> %s (blksize=%zu)\n", fname, path, blksize);
+        fflush(stdout);
+        if (has_blksize) {
+            uint8_t oack[128];
+            size_t o = 0;
+            oack[o++] = 0; oack[o++] = 6;
+            o += (size_t)snprintf((char *)oack + o, sizeof(oack) - o, "blksize") + 1;
+            o += (size_t)snprintf((char *)oack + o, sizeof(oack) - o, "%zu", blksize) + 1;
+            sendto(tx, oack, o, 0, (const struct sockaddr *)src, sizeof(*src));
+        } else {
+            uint8_t ack0[4] = { 0, 4, 0, 0 };
+            sendto(tx, ack0, 4, 0, (const struct sockaddr *)src, sizeof(*src));
+        }
+        uint8_t *pkt = malloc(4 + blksize);
+        struct pollfd pfd = { .fd = tx, .events = POLLIN };
+        if (pkt) {
+            while (poll(&pfd, 1, 2000) > 0) {
+                ssize_t nr = recv(tx, pkt, 4 + blksize, 0);
+                if (nr < 4) break;
+                uint16_t dop = ((uint16_t)pkt[0] << 8) | pkt[1];
+                uint16_t blk = ((uint16_t)pkt[2] << 8) | pkt[3];
+                if (dop != 3) break;
+                if (nr > 4) (void)write(fd, pkt + 4, (size_t)(nr - 4));
+                uint8_t ackp[4] = { 0, 4, (uint8_t)(blk >> 8), (uint8_t)(blk & 0xff) };
+                sendto(tx, ackp, 4, 0, (const struct sockaddr *)src, sizeof(*src));
+                if ((size_t)(nr - 4) < blksize) break;
+            }
+            free(pkt);
+        }
+        close(fd);
+    }
+    close(tx);
+}
+
+static void *tftp_sniffer_thread(void *arg) {
+    (void)arg;
+    int s = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (s < 0) return NULL;
+    struct sockaddr_qrtr me;
+    socklen_t ml = sizeof(me);
+    memset(&me, 0, sizeof(me));
+    /* First send a dummy lookup to control port so kernel af_qrtr assigns a real non-zero ephemeral port */
+    struct sockaddr_qrtr ctrl = { .sq_family = AF_QIPCRTR, .sq_node = 1, .sq_port = 0xfffffffe };
+    struct qrtr_ctrl_pkt lkp;
+    memset(&lkp, 0, sizeof(lkp));
+    lkp.cmd = 10; /* QRTR_TYPE_NEW_LOOKUP */
+    lkp.server.service = 0x1000;
+    sendto(s, &lkp, sizeof(lkp), 0, (struct sockaddr *)&ctrl, sizeof(ctrl));
+    /* Drain lookup reply */
+    struct pollfd pfd = { .fd = s, .events = POLLIN };
+    uint8_t buf[1024];
+    while (poll(&pfd, 1, 200) > 0) recv(s, buf, sizeof(buf), 0);
+
+    if (getsockname(s, (struct sockaddr *)&me, &ml) != 0 || me.sq_port == 0) {
+        printf("[TFTP] Failed to get non-zero QRTR port (node=%u port=%u)\n", me.sq_node, me.sq_port);
+        fflush(stdout);
+        close(s);
+        return NULL;
+    }
+    ctrl.sq_node = me.sq_node;
+    /* Announce TFTP (4096 = 0x1000) for instances 0, 1, 2, 3, 4 */
+    for (uint32_t inst = 0; inst <= 4; inst++) {
+        struct qrtr_ctrl_pkt pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.cmd = 4; /* QRTR_TYPE_NEW_SERVER */
+        pkt.server.service = 4096;
+        pkt.server.instance = inst;
+        pkt.server.node = me.sq_node;
+        pkt.server.port = me.sq_port;
+        sendto(s, &pkt, sizeof(pkt), 0, (struct sockaddr *)&ctrl, sizeof(ctrl));
+    }
+    printf("[TFTP] REAL PORT bound: service=4096 (0x1000) node=%u port=%u\n", me.sq_node, me.sq_port);
+    fflush(stdout);
+    while (1) {
+        if (poll(&pfd, 1, 5000) <= 0) continue;
+        struct sockaddr_qrtr src;
+        socklen_t sl = sizeof(src);
+        ssize_t n = recvfrom(s, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src, &sl);
+        if (n > 0) {
+            buf[n] = 0;
+            uint16_t op = (n >= 2) ? ((uint16_t)buf[0] << 8 | buf[1]) : 0;
+            if (src.sq_port == 0xfffffffe) continue; /* ignore QRTR control msgs */
+            printf("[TFTP] RX %zd B from node=%u port=%u op=%u file=%s\n",
+                   n, src.sq_node, src.sq_port, op, (n > 2) ? (char *)(buf + 2) : "");
+            fflush(stdout);
+            if (op == 1 || op == 2) {
+                tftp_handle_req(buf, (size_t)n, &src);
+            }
+        }
+    }
+    close(s);
+    return NULL;
+}
+
 static void *efs_sync_thread(void *arg) {
     (void)arg;
     /* Wait up to 10s for mhi_0306_02.01.00_pipe_10 (EFS) to appear in Mission Mode */
@@ -810,68 +1044,78 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ESOC_REG_REQ_ENG failed: %s\n", strerror(errno));
     }
 
-    pthread_t th;
-    pthread_create(&th, NULL, subsys_open_thread, NULL);
-
-    /* Wait for ESOC_REQ_IMG or MHI SAHARA device */
-    unsigned int req = 0;
-    printf("Waiting for ESOC_WAIT_FOR_REQ...\n");
-    fflush(stdout);
-    if (ioctl(efd, ESOC_WAIT_FOR_REQ, &req) == 0) {
-        printf("Received ESOC req=%u\n", req);
-        fflush(stdout);
-    } else {
-        fprintf(stderr, "ESOC_WAIT_FOR_REQ failed: %s\n", strerror(errno));
-    }
-
-    /* Wait up to 15s for MHI SAHARA channel to appear */
-    char sahara_dev[256];
-    int found = 0;
-    for (int i = 0; i < 150; i++) {
-        if (find_sahara_dev(sahara_dev, sizeof(sahara_dev)) == 0) {
-            found = 1;
-            break;
-        }
-        usleep(100000);
-    }
-
-    if (!found) {
-        fprintf(stderr, "Timed out waiting for MHI SAHARA device!\n");
-        unsigned int nf = ESOC_BOOT_FAIL;
-        ioctl(efd, ESOC_NOTIFY, &nf);
-        close(efd);
-        return 2;
-    }
-
-    int rc = run_sahara(sahara_dev);
-    if (rc == 0) {
-        unsigned int n1 = ESOC_IMG_XFER_DONE;
-        unsigned int n2 = ESOC_BOOT_DONE;
-        ioctl(efd, ESOC_NOTIFY, &n1);
-        printf("Sent ESOC_IMG_XFER_DONE, waiting 2s...\n");
-        fflush(stdout);
-        sleep(2);
-        ioctl(efd, ESOC_NOTIFY, &n2);
-        printf("Sent ESOC_BOOT_DONE! Waiting 3s for Mission Mode & QRTR...\n");
-        fflush(stdout);
-        sleep(3);
-        pthread_t eth;
-        pthread_create(&eth, NULL, efs_sync_thread, NULL);
-        dump_mhi_0306();
-        probe_qrtr_services();
-        if (argc > 1 && strcmp(argv[1], "--daemon") == 0) {
-            printf("Staying alive to hold /dev/subsys_esoc0 open...\n");
+    for (int boot_try = 0; boot_try < 2; boot_try++) {
+        if (boot_try > 0) {
+            printf("Retrying SDX55M boot (attempt %d) after Sahara reset...\n", boot_try + 1);
             fflush(stdout);
-            pthread_t dth;
-            pthread_create(&dth, NULL, dms_online_thread, NULL);
-            while (1) sleep(3600);
+            sleep(3);
         }
-    } else {
-        fprintf(stderr, "Sahara transfer failed (rc=%d)\n", rc);
-        unsigned int nf = ESOC_BOOT_FAIL;
-        ioctl(efd, ESOC_NOTIFY, &nf);
+        pthread_t th;
+        pthread_create(&th, NULL, subsys_open_thread, NULL);
+        pthread_detach(th);
+
+        /* Wait for ESOC_REQ_IMG or MHI SAHARA device */
+        unsigned int req = 0;
+        printf("Waiting for ESOC_WAIT_FOR_REQ...\n");
+        fflush(stdout);
+        if (ioctl(efd, ESOC_WAIT_FOR_REQ, &req) == 0) {
+            printf("Received ESOC req=%u\n", req);
+            fflush(stdout);
+        } else {
+            fprintf(stderr, "ESOC_WAIT_FOR_REQ failed: %s\n", strerror(errno));
+        }
+
+        /* Wait up to 15s for MHI SAHARA channel to appear */
+        char sahara_dev[256];
+        int found = 0;
+        for (int i = 0; i < 150; i++) {
+            if (find_sahara_dev(sahara_dev, sizeof(sahara_dev)) == 0) {
+                found = 1;
+                break;
+            }
+            usleep(100000);
+        }
+
+        if (!found) {
+            fprintf(stderr, "Timed out waiting for MHI SAHARA device!\n");
+            unsigned int nf = ESOC_BOOT_FAIL;
+            ioctl(efd, ESOC_NOTIFY, &nf);
+            continue;
+        }
+
+        int rc = run_sahara(sahara_dev);
+        if (rc == 0) {
+            unsigned int n1 = ESOC_IMG_XFER_DONE;
+            unsigned int n2 = ESOC_BOOT_DONE;
+            ioctl(efd, ESOC_NOTIFY, &n1);
+            printf("Sent ESOC_IMG_XFER_DONE, waiting 2s...\n");
+            fflush(stdout);
+            sleep(2);
+            ioctl(efd, ESOC_NOTIFY, &n2);
+            printf("Sent ESOC_BOOT_DONE! Waiting 3s for Mission Mode & QRTR...\n");
+            fflush(stdout);
+            sleep(3);
+            pthread_t eth, tth;
+            pthread_create(&eth, NULL, efs_sync_thread, NULL);
+            pthread_create(&tth, NULL, tftp_sniffer_thread, NULL);
+            dump_mhi_0306();
+            probe_qrtr_services();
+            if (argc > 1 && strcmp(argv[1], "--daemon") == 0) {
+                printf("Staying alive to hold /dev/subsys_esoc0 open...\n");
+                fflush(stdout);
+                pthread_t dth;
+                pthread_create(&dth, NULL, dms_online_thread, NULL);
+                while (1) sleep(3600);
+            }
+            close(efd);
+            return 0;
+        } else {
+            fprintf(stderr, "Sahara transfer failed (rc=%d)\n", rc);
+            unsigned int nf = ESOC_BOOT_FAIL;
+            ioctl(efd, ESOC_NOTIFY, &nf);
+        }
     }
 
     close(efd);
-    return rc == 0 ? 0 : 3;
+    return 3;
 }

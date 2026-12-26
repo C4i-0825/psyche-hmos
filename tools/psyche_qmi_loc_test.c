@@ -132,23 +132,58 @@ static void parse_position_ind(const uint8_t *p, uint16_t len) {
 
 static void parse_sv_ind(const uint8_t *p, uint16_t len) {
     size_t off = 0;
-    int sv_cnt = -1;
+    int printed = 0;
     while (off + 3 <= len) {
         uint8_t t = p[off];
         uint16_t l;
         memcpy(&l, p + off + 1, 2);
         off += 3;
         if (off + l > len) break;
-        if (t == 0x01 && l >= 1) {
-            sv_cnt = p[off];
-        } else if (t == 0x10 && l >= 1) {
-            sv_cnt = p[off];
+        if ((t == 0x10 || t == 0x11) && l >= 1) {
+            uint8_t cnt = p[off];
+            printf("[QMI_LOC SV] TLV=0x%02x len=%u cnt=%u", t, l, cnt);
+            if (cnt > 0 && l >= 1 + 25) {
+                size_t esz = (l - 1) / cnt;
+                int shown = 0, nz = 0;
+                float max_cn0 = 0.0f;
+                int sys_cnt[8] = {0};
+                for (uint8_t i = 0; i < cnt && 1 + (size_t)(i + 1) * esz <= l; i++) {
+                    const uint8_t *e = p + off + 1 + i * esz;
+                    uint32_t sys = 0; uint16_t svid = 0; uint8_t st = 0; float snr = 0.0f;
+                    if (esz >= 28) {
+                        memcpy(&sys, e + 4, 4);
+                        memcpy(&svid, e + 8, 2);
+                        st = e[11];
+                        memcpy(&snr, e + 24, 4);
+                    }
+                    if (sys < 8) sys_cnt[sys]++;
+                    if (snr > 0.1f) { nz++; if (snr > max_cn0) max_cn0 = snr; }
+                    if (shown < 3 && t == 0x10) {
+                        printf(" [s=%u id=%u st=%u cn0=%.1f]", sys, svid, st, snr);
+                        shown++;
+                    }
+                }
+                printf(" nz_cn0=%d max_cn0=%.1f sys(G=%d,R=%d,S=%d,B=%d,E=%d) (esz=%zu)",
+                       nz, max_cn0, sys_cnt[1], sys_cnt[2], sys_cnt[3], sys_cnt[4], sys_cnt[5], esz);
+                if (t == 0x10) {
+                    const uint8_t *e0 = p + off + 1;
+                    printf("\n  SV0 hex:");
+                    for (size_t k = 0; k < esz && k < 32; k++) printf(" %02x", e0[k]);
+                }
+            } else {
+                printf(" raw:");
+                for (uint16_t k = 0; k < l && k < 16; k++) printf(" %02x", p[off + k]);
+            }
+            printf("\n");
+            printed = 1;
         }
         off += l;
     }
-    printf("[QMI_LOC SV] count=%d (raw_len=%u):", sv_cnt, len);
-    for (uint16_t i = 0; i < len && i < 48; i++) printf(" %02x", p[i]);
-    printf("\n");
+    if (!printed) {
+        printf("[QMI_LOC SV] raw_len=%u:", len);
+        for (uint16_t i = 0; i < len && i < 24; i++) printf(" %02x", p[i]);
+        printf("\n");
+    }
     fflush(stdout);
 }
 
@@ -225,6 +260,41 @@ static void check_dms_mode(int s) {
     }
 }
 
+static void check_nas_rf(int s) {
+    struct sockaddr_qrtr me;
+    socklen_t ml = sizeof(me);
+    memset(&me, 0, sizeof(me));
+    if (getsockname(s, (struct sockaddr *)&me, &ml) != 0) return;
+    struct sockaddr_qrtr ctrl = { .sq_family = AF_QIPCRTR, .sq_node = me.sq_node, .sq_port = 0xfffffffe };
+    struct qrtr_ctrl_pkt pkt = {0};
+    pkt.cmd = 10;
+    pkt.server.service = 0x03; /* QMI_NAS */
+    sendto(s, &pkt, sizeof(pkt), 0, (struct sockaddr *)&ctrl, sizeof(ctrl));
+    uint32_t nnode = 0, nport = 0;
+    struct pollfd pfd = { .fd = s, .events = POLLIN };
+    while (poll(&pfd, 1, 1000) > 0) {
+        struct qrtr_ctrl_pkt rx;
+        ssize_t n = recv(s, &rx, sizeof(rx), 0);
+        if (n < (ssize_t)sizeof(rx)) break;
+        if (rx.cmd == 4 && rx.server.service == 0x03 && rx.server.node != 0) {
+            nnode = rx.server.node; nport = rx.server.port; break;
+        }
+    }
+    if (!nnode) { printf("QMI_NAS not found\n"); return; }
+    printf("Found QMI_NAS at node=%u port=%u\n", nnode, nport);
+    /* 0x0031 = GET_RF_BAND_INFO, 0x004F = GET_SIGNAL_INFO */
+    send_qmi(s, nnode, nport, 60, 0x0031, NULL, 0);
+    send_qmi(s, nnode, nport, 61, 0x004F, NULL, 0);
+    for (int i = 0; i < 6 && poll(&pfd, 1, 400) > 0; i++) {
+        uint8_t rx[512];
+        ssize_t n = recv(s, rx, sizeof(rx), 0);
+        if (n >= (ssize_t)sizeof(struct qmi_hdr)) {
+            struct qmi_hdr *h = (struct qmi_hdr *)rx;
+            if (h->type == 2) dump_hex("QMI_NAS RESP", h->msg_id, rx + sizeof(*h), h->len);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     int seconds = (argc > 1) ? atoi(argv[1]) : 8;
     int s = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
@@ -234,6 +304,7 @@ int main(int argc, char **argv) {
     }
 
     check_dms_mode(s);
+    check_nas_rf(s);
 
     uint32_t node = 0, port = 0;
     if (find_qmi_loc(s, &node, &port) != 0) {
@@ -243,40 +314,80 @@ int main(int argc, char **argv) {
     }
     printf("Found QMI_LOC at node=%u port=%u\n", node, port);
 
-    /* 1. Register events: POS(0x1) | SV(0x2) | NMEA(0x4) | ENGINE(0x80) | FIX_SESSION(0x100) */
+    /* 0. Query QMI_GET_SUPPORTED_MSGS_REQ (0x001E) to list EVERY supported QMI_LOC msg ID! */
+    send_qmi(s, node, port, 99, 0x001E, NULL, 0);
+    {
+        struct pollfd spfd = { .fd = s, .events = POLLIN };
+        uint8_t srx[1024];
+        for (int tries = 0; tries < 5 && poll(&spfd, 1, 500) > 0; tries++) {
+            ssize_t sn = recv(s, srx, sizeof(srx), 0);
+            if (sn >= (ssize_t)sizeof(struct qmi_hdr)) {
+                struct qmi_hdr *sh = (struct qmi_hdr *)srx;
+                if (sh->msg_id != 0x001E) continue;
+                printf("[QMI_LOC 0x001E] msg=0x%04x len=%u\n", sh->msg_id, sh->len);
+                const uint8_t *sp = srx + sizeof(*sh);
+                size_t so = 0;
+                while (so + 3 <= sh->len) {
+                    uint8_t t = sp[so];
+                    uint16_t l; memcpy(&l, sp + so + 1, 2);
+                    so += 3;
+                    if (so + l > sh->len) break;
+                    if (t == 0x10 && l >= 2) {
+                        uint16_t blen; memcpy(&blen, sp + so, 2);
+                        printf("[QMI_LOC SUPPORTED MSGS] (%u bytes):", blen);
+                        for (uint16_t b = 0; b < blen && 2 + b < l; b++) {
+                            for (int bit = 0; bit < 8; bit++) {
+                                if (sp[so + 2 + b] & (1u << bit)) {
+                                    uint16_t mid = (uint16_t)(b * 8 + bit);
+                                    if (mid >= 0x30) printf(" 0x%04x", mid);
+                                }
+                            }
+                        }
+                        printf("\n");
+                    }
+                    so += l;
+                }
+                fflush(stdout);
+                break;
+            }
+        }
+    }
+
+    /* 1. Register events: POS(0x1) | SV(0x2) | NMEA(0x4) | ENGINE(0x80) | FIX_SESSION(0x100) | MEAS(1<<17) | MEAS_SV(1<<26) */
     uint8_t pl[128];
     size_t off = 0;
-    uint64_t mask = 0x01 | 0x02 | 0x04 | 0x80 | 0x100;
+    uint64_t mask = 0x01 | 0x02 | 0x04 | 0x80 | 0x100 | (1ULL << 17) | (1ULL << 26);
     off = append_tlv(pl, off, 0x01, &mask, 8);
     send_qmi(s, node, port, 1, QMI_LOC_REG_EVENTS_REQ, pl, (uint16_t)off);
 
-    /* 1a. Enable ALL NMEA sentence types: QMI_LOC_SET_NMEA_TYPES_REQ (0x003E) */
-    uint32_t nmea_all = 0x0000FFFF;
+    /* 1a. Enable ALL NMEA sentence types including BDS/GLONASS: QMI_LOC_SET_NMEA_TYPES_REQ (0x003E) */
+    uint32_t nmea_all = 0x00FFFFFF;
     off = append_tlv(pl, 0, 0x01, &nmea_all, 4);
     send_qmi(s, node, port, 9, 0x003E, pl, (uint16_t)off);
+    usleep(150000);
 
     /* 1b. Unlock GNSS engine: QMI_LOC_SET_ENGINE_LOCK_REQ (0x003A), lockType=1 (NONE) */
     uint32_t lock_none = 1;
     off = append_tlv(pl, 0, 0x01, &lock_none, 4);
     send_qmi(s, node, port, 10, 0x003A, pl, (uint16_t)off);
+    usleep(150000);
 
     /* 1c. Set operation mode: QMI_LOC_SET_OPERATION_MODE_REQ (0x004A), mode=4 (STANDALONE) */
     uint32_t op_standalone = 4;
     off = append_tlv(pl, 0, 0x01, &op_standalone, 4);
     send_qmi(s, node, port, 11, 0x004A, pl, (uint16_t)off);
+    usleep(150000);
 
-    /* 1d. Inject UTC time: QMI_LOC_INJECT_UTC_TIME_REQ (0x0038) */
-    time_t utc_src = time(NULL);
-    if (argc > 2) utc_src = (time_t)atoll(argv[2]);
-    uint64_t utc_ms = (uint64_t)utc_src * 1000ULL;
-    printf("Injecting UTC epoch=%lld ms\n", (long long)utc_ms);
-    uint32_t utc_unc = 5000;
+    /* 1d. Inject real UTC time (2026-12-26) */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t utc_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+    uint32_t time_unc_ms = 5000;
     off = 0;
     off = append_tlv(pl, off, 0x01, &utc_ms, 8);
-    off = append_tlv(pl, off, 0x02, &utc_unc, 4);
+    off = append_tlv(pl, off, 0x02, &time_unc_ms, 4);
     send_qmi(s, node, port, 12, 0x0038, pl, (uint16_t)off);
-
-    usleep(300000);
+    usleep(150000);
 
     /* 2. Start periodic GNSS session: sessionId=1, recurrence=1 (periodic), minInterval=1000ms */
     off = 0;
