@@ -232,6 +232,13 @@ if [ -f /compat/firmware/aw8697_haptic.bin ] && [ -w /sys/devices/platform/soc/a
   echo 1 > /sys/devices/platform/soc/a8c000.i2c/i2c-2/2-005a/ram_update 2>/dev/null || true
 fi
 $P set psyche.debug.start.vibrator_hdi true
+if [ -x /compat/bin/psyche-start-sensors.sh ]; then
+  echo "[psyche-desktop] Starting SM8250 SLPI + sscrpcd + Navigation Sensor HDI..."
+  /compat/bin/psyche-start-sensors.sh
+fi
+if [ -x /compat/bin/psyche-xtra-refresh.sh ]; then
+  /compat/bin/psyche-xtra-refresh.sh &
+fi
 $B sleep 2
 $P set psyche.debug.start.vibrator true
 $P set bootevent.boot.completed true

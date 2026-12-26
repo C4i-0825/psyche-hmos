@@ -356,16 +356,27 @@ static int run_sahara(const char *sahara_dev) {
         }
         case 0x09: /* SAHARA_MEMORY_DEBUG_ID */
         case 0x10: /* SAHARA_64_BITS_MEMORY_DEBUG_ID */ {
-            printf("Sahara MEMORY_DEBUG (0x%x) -> sending SAHARA_RESET (0x07) to skip ramdump\n", hdr->cmd);
+            printf("Sahara MEMORY_DEBUG (0x%x) -> sending SAHARA_RESET (0x07) and returning for clean retry\n", hdr->cmd);
             fflush(stdout);
             struct sahara_hdr rst = { .cmd = 0x07, .len = sizeof(rst) };
-            if (write_all(fd, &rst, sizeof(rst)) != 0) goto out_err;
-            break;
+            (void)write_all(fd, &rst, sizeof(rst));
+            /* Wait briefly (up to 500ms) for RESET_RESP (0x08), then immediately close & return 2 */
+            struct pollfd rpfd = { .fd = fd, .events = POLLIN };
+            if (poll(&rpfd, 1, 500) > 0) {
+                (void)read(fd, rxbuf, sizeof(rxbuf));
+            }
+            if (img_fd >= 0) close(img_fd);
+            free(txbuf);
+            close(fd);
+            return 2;
         }
         case 0x08: /* SAHARA_RESET_RESP_ID */ {
-            printf("Sahara RESET_RESP (0x08) received -> continuing boot\n");
+            printf("Sahara RESET_RESP (0x08) received -> returning for clean retry\n");
             fflush(stdout);
-            break;
+            if (img_fd >= 0) close(img_fd);
+            free(txbuf);
+            close(fd);
+            return 2;
         }
         default:
             printf("Sahara unhandled cmd=0x%x len=%u\n", hdr->cmd, hdr->len);
@@ -1044,19 +1055,28 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ESOC_REG_REQ_ENG failed: %s\n", strerror(errno));
     }
 
-    for (int boot_try = 0; boot_try < 2; boot_try++) {
+    for (int boot_try = 0; boot_try < 4; boot_try++) {
         if (boot_try > 0) {
-            printf("Retrying SDX55M boot (attempt %d) after Sahara reset...\n", boot_try + 1);
+            printf("Retrying SDX55M boot (attempt %d/4) after clean reset...\n", boot_try + 1);
             fflush(stdout);
-            sleep(3);
+            /* Wait up to 6s for stale MHI SAHARA channel to disappear before power-on */
+            char tmp_dev[256];
+            for (int w = 0; w < 30; w++) {
+                if (find_sahara_dev(tmp_dev, sizeof(tmp_dev)) != 0) break;
+                usleep(200000);
+            }
+            sleep(2);
+        }
+        if (g_subsys_fd >= 0) {
+            close(g_subsys_fd);
+            g_subsys_fd = -1;
         }
         pthread_t th;
-        pthread_create(&th, NULL, subsys_open_thread, NULL);
-        pthread_detach(th);
+        int th_created = (pthread_create(&th, NULL, subsys_open_thread, NULL) == 0);
 
         /* Wait for ESOC_REQ_IMG or MHI SAHARA device */
         unsigned int req = 0;
-        printf("Waiting for ESOC_WAIT_FOR_REQ...\n");
+        printf("Waiting for ESOC_WAIT_FOR_REQ (attempt %d/4)...\n", boot_try + 1);
         fflush(stdout);
         if (ioctl(efd, ESOC_WAIT_FOR_REQ, &req) == 0) {
             printf("Received ESOC req=%u\n", req);
@@ -1080,6 +1100,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Timed out waiting for MHI SAHARA device!\n");
             unsigned int nf = ESOC_BOOT_FAIL;
             ioctl(efd, ESOC_NOTIFY, &nf);
+            if (th_created) pthread_join(th, NULL);
             continue;
         }
 
@@ -1094,6 +1115,7 @@ int main(int argc, char **argv) {
             ioctl(efd, ESOC_NOTIFY, &n2);
             printf("Sent ESOC_BOOT_DONE! Waiting 3s for Mission Mode & QRTR...\n");
             fflush(stdout);
+            if (th_created) pthread_detach(th);
             sleep(3);
             pthread_t eth, tth;
             pthread_create(&eth, NULL, efs_sync_thread, NULL);
@@ -1110,9 +1132,15 @@ int main(int argc, char **argv) {
             close(efd);
             return 0;
         } else {
-            fprintf(stderr, "Sahara transfer failed (rc=%d)\n", rc);
+            fprintf(stderr, "Sahara transfer returned rc=%d (%s) -> notifying ESOC_BOOT_FAIL and joining subsys_open_thread\n",
+                    rc, rc == 2 ? "ramdump reset" : "error");
             unsigned int nf = ESOC_BOOT_FAIL;
             ioctl(efd, ESOC_NOTIFY, &nf);
+            if (th_created) pthread_join(th, NULL);
+            if (g_subsys_fd >= 0) {
+                close(g_subsys_fd);
+                g_subsys_fd = -1;
+            }
         }
     }
 
