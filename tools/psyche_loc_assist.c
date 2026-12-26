@@ -403,17 +403,36 @@ int main(int argc, char **argv) {
                     if (parse_tlv(body, blen, 0x01, tmp, sizeof(tmp)) >= 4) memcpy(&st, tmp, 4);
                     printf("[ENGINE] state=%u\n", st);
                 } else if (h->msg_id == MSG_LOC_POS_IND) {
-                    uint8_t tmp[16];
+                    uint8_t tmp[64];
                     uint32_t st = 99;
                     double lat = 0, lon = 0;
+                    float hacc = -1, vunc = -1, speed = -1, alt = 0;
                     int hl = 0, ho = 0;
+                    uint64_t utc = 0; uint32_t tech = 0;
+                    float pdop = -1, hdop = -1, vdop = -1;
+                    int sats = -1;
                     if (parse_tlv(body, blen, 0x01, tmp, sizeof(tmp)) >= 4) memcpy(&st, tmp, 4);
                     if (parse_tlv(body, blen, 0x10, tmp, sizeof(tmp)) >= 8) { memcpy(&lat, tmp, 8); hl = 1; }
                     if (parse_tlv(body, blen, 0x11, tmp, sizeof(tmp)) >= 8) { memcpy(&lon, tmp, 8); ho = 1; }
-                    printf("[POS] status=%u fix=%d lat=%.6f lon=%.6f\n", st, (hl && ho && st == 0), lat, lon);
+                    if (parse_tlv(body, blen, 0x12, tmp, sizeof(tmp)) >= 4) memcpy(&hacc, tmp, 4);
+                    if (parse_tlv(body, blen, 0x18, tmp, sizeof(tmp)) >= 4) memcpy(&speed, tmp, 4);
+                    if (parse_tlv(body, blen, 0x1A, tmp, sizeof(tmp)) >= 4) memcpy(&alt, tmp, 4);
+                    if (parse_tlv(body, blen, 0x1C, tmp, sizeof(tmp)) >= 4) memcpy(&vunc, tmp, 4);
+                    if (parse_tlv(body, blen, 0x23, tmp, sizeof(tmp)) >= 4) memcpy(&tech, tmp, 4);
+                    if (parse_tlv(body, blen, 0x24, tmp, sizeof(tmp)) >= 12) {
+                        memcpy(&pdop, tmp, 4); memcpy(&hdop, tmp + 4, 4); memcpy(&vdop, tmp + 8, 4);
+                    }
+                    if (parse_tlv(body, blen, 0x25, tmp, sizeof(tmp)) >= 8) memcpy(&utc, tmp, 8);
+                    {
+                        int sl = parse_tlv(body, blen, 0x2C, tmp, sizeof(tmp));
+                        if (sl >= 1) sats = tmp[0];
+                    }
+                    printf("[POS] status=%u fix=%d lat=%.6f lon=%.6f hacc=%.1f sats=%d pdop=%.1f hdop=%.1f vdop=%.1f tech=0x%x utc=%llu spd=%.1f alt=%.1f vunc=%.1f\n",
+                           st, (hl && ho && st == 0), lat, lon, hacc, sats, pdop, hdop, vdop,
+                           tech, (unsigned long long)utc, speed, alt, vunc);
                 } else if (h->msg_id == MSG_LOC_SV_IND) {
                     int cnt = 0; float maxcn0 = 0;
-                    size_t o = 0; uint8_t svbuf[1024]; int svl = -1;
+                    size_t o = 0; uint8_t svbuf[4096]; int svl = -1;
                     while (o + 3 <= blen) {
                         uint8_t tt = body[o]; uint16_t ll; memcpy(&ll, body + o + 1, 2);
                         o += 3; if (o + ll > blen) break;

@@ -31,11 +31,13 @@ Porting **HarmonyOS NEXT (`CMM-AL00`, `7.0.0.111(SP12)`)** to **Xiaomi 12X (`psy
 | **Lockscreen & PIN** | Working | Normal `SCBScreenLock` UI + pure-software OpenSSL `UserAuth 4.1` & `PinAuth 3.0` (`tools/psyche_useriam_hdi_publisher.cpp`, 96-byte HarmonyOS 7.0 Scrypt+SHA256 verification) |
 | **App Installation** | Working | `tools/psyche_bundle_cli.c` (`INSTALL_BUNDLE` init service) + `tools/psyche_installs_shim.c` (Linux 4.19 `faccessat(AT_SYMLINK_NOFOLLOW)` compat shim fixing `9568356`) — **27/27** offline `/preload/app/` apps installed cleanly; wireless `hdcd` (TCP 5555) live |
 | **HUKS (`SA:3510`)** | Working | Pure-software OpenSSL HUKS engine + passthrough HDI 1.2 (`SA:3510 READY`), enabling AppGallery app browsing |
-| **Location (`locationhub`)** | Partial | `SA:2802 / 2804 / 2805` online; hardware satellite GNSS lives in external SDX55 modem (`esoc0`) |
-| **Bluetooth (QCA6390)** | In Progress | `tools/psyche_qca6390_bt_bridge.c` powers on QCA6390 via `/dev/btpower` (`0xbfad`), downloads `htbtfw20.tlv` + `htnv20.bin` at 3 Mbps, passes `HCI_Reset`; `hci_interface_service` (`RC=0`) & `SA:1130` online; UI toggle enable path under investigation |
+| **Location & Navigation (GNSS + Indoor Wi-Fi)** | Working | External SDX55M 5G modem (`psyche_sdx55_boot.c` Sahara/TFTP/DMS ONLINE + race fix), `QMI_LOC 0x00A7` XTRA3 ephemeris injection + `compat/bin/psyche-xtra-refresh.sh` auto-refresh, NMEA `$GxGGA` real outdoor fix (~5.5 m accuracy, up to 12 sats), plus Wi-Fi scan + self-learned AP database indoor positioning fallback (`tools/psyche_vendor_gnss_qmi.c`) — Amap outdoor & indoor blue dot verified |
+| **Navigation Sensors (SLPI 8-Sensor HDI)** | Working | SM8250 SLPI (`subsys7`) + isolated `sscrpcd sensorspd` + QRTR Service 400 (`sns_client`) -> HarmonyOS Sensor HDI v3.1 (`tools/sensors/`, `SA:3601` + `SA:3602`): `lsm6dso` Accel & Gyro, `ak0991x` Magnetometer, Orientation, Gravity, 9-axis Rotation Vector, Game RV, Geomagnetic RV — live Amap heading arrow verified |
+| **Bluetooth (QCA6390) & Huawei HiCar** | Working | QCA6390 BT 5.2 (`SA:1130`) + end-to-end wireless Huawei HiCar projection (video, audio, touch) |
+| **Dual-Boot Menu & Boot Animation** | Working | Static zero-dependency DRM/KMS 1080×2400 graphical boot selector (`tools/psyche_bootmenu.c`, Vol+/Vol-/Power, safe UFS `sde` GPT slot switch to untouched Slot A Android) + official HarmonyOS NEXT boot animation (`libsheng_boot_vulkan.so`) |
+| **Full Composite USB** | Working | 3-in-1 composite USB gadget (`VID_12D1&PID_5000`): MTP File Transfer + USB HDC (`ffs.hdc`) + CDC-ACM serial console with replug recovery (`compat/bin/psyche-usb-setup.sh`) |
 
 ## Next Steps
 
-1. **Bluetooth UI Toggle**: Capture `hilog` on `bluetooth_service` (`SA:1130`) / `psyche_bt_bridge` when toggling BT in Settings to complete end-to-end scanning & pairing.
-2. **AppGallery Install Flow**: Diagnose why AppGallery browses apps cleanly after `SA:3510` HUKS bring-up but blocks on install (likely HMS account / cloud attestation or download-install service).
-3. **Offline Audit**: Always run `python3 tools/audit_stage3_offline.py` in WSL2 before rebooting.
+1. **Additional Sensors**: Add on-change `ambient_light` (`TMD3719ALSPRX`) and `pedometer` support to `tools/sensors/`.
+2. **Offline Audit**: Always run `python3 tools/audit_stage3_offline.py` in WSL2 before rebooting.
