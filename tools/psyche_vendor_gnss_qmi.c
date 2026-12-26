@@ -227,6 +227,80 @@ static int64_t now_boottime_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+/* SDX55M keeps POSITION_REPORT at status=IN_PROGRESS(1) (with a bogus large hacc) even
+ * after the engine has a genuine fix; the real solution is visible in the NMEA GGA/RMC
+ * stream (fix quality 1, 5 satellites, HDOP 1.0).  So derive the location fix from GGA
+ * so HarmonyOS actually receives positions. */
+static void handle_nmea_gga(const char *nmea) {
+    char buf[256];
+    size_t n = strlen(nmea);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    memcpy(buf, nmea, n);
+    buf[n] = '\0';
+
+    char *f[16];
+    int nf = 0;
+    char *p = buf;
+    while (nf < 16) {
+        f[nf++] = p;
+        char *c = strchr(p, ',');
+        if (!c) break;
+        *c = '\0';
+        p = c + 1;
+    }
+    if (nf < 10) return;
+    char *star = strchr(f[6], '*');
+    if (star) *star = '\0';
+    int qual = atoi(f[6]);
+    if (qual <= 0 || !f[2][0] || !f[4][0]) return;
+
+    double latv = atof(f[2]);
+    int deg = (int)(latv / 100.0);
+    double lat = (double)deg + (latv - (double)deg * 100.0) / 60.0;
+    if (f[3][0] == 'S') lat = -lat;
+
+    double lonv = atof(f[4]);
+    deg = (int)(lonv / 100.0);
+    double lon = (double)deg + (lonv - (double)deg * 100.0) / 60.0;
+    if (f[5][0] == 'W') lon = -lon;
+    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) return;
+
+    int sats = atoi(f[7]);
+    double hdop = atof(f[8]);
+    double alt = atof(f[9]);
+    double acc = (hdop > 0.05 ? hdop * 5.0 : 10.0); /* rough 1-sigma from HDOP */
+    if (acc < 3.0) acc = 3.0;
+    if (acc > 100.0) acc = 100.0;
+
+    GnssLocation loc;
+    memset(&loc, 0, sizeof(loc));
+    loc.size = sizeof(loc);
+    loc.fieldValidity = (1u << 0) /* LAT_LONG */ | (1u << 1) /* ALTITUDE */ |
+                        (1u << 4) /* HORIZONTAL_ACCURACY */ | (1u << 5) /* VERTICAL_ACCURACY */;
+    loc.latitude = lat;
+    loc.longitude = lon;
+    loc.altitude = alt;
+    loc.horizontalAccuracy = (float)acc;
+    loc.verticalAccuracy = (float)(acc * 1.5);
+    loc.timeForFix = now_utc_ms();
+    loc.timeSinceBoot = now_boottime_ns();
+    loc.timeUncertainty = 0;
+
+    static uint32_t s_nmea_fix_cnt = 0;
+    s_nmea_fix_cnt++;
+    g_last_fix = loc;
+    g_last_fix_ts = time(NULL);
+    if (s_nmea_fix_cnt <= 5 || (s_nmea_fix_cnt % 30) == 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "NMEA_FIX #%u q=%d lat=%.6f lon=%.6f alt=%.1f acc=%.1f sats=%d hdop=%.1f",
+                 s_nmea_fix_cnt, qual, lat, lon, alt, acc, sats, hdop);
+        klog(msg);
+    }
+    if (g_client_active && g_cb.locationUpdate) {
+        g_cb.locationUpdate(&loc);
+    }
+}
+
 static void handle_position_report(const uint8_t *p, uint16_t len) {
     uint32_t sess_status = 99;
     double lat = 0.0, lon = 0.0;
@@ -326,6 +400,8 @@ static void handle_nmea_ind(const uint8_t *p, uint16_t len) {
             size_t n = (l < sizeof(buf) - 1) ? l : sizeof(buf) - 1;
             memcpy(buf, p + off, n);
             buf[n] = '\0';
+            if (buf[0] == '$' && buf[3] == 'G' && buf[4] == 'G' && buf[5] == 'A')
+                handle_nmea_gga(buf);
             g_cb.nmeaCallback(now_utc_ms(), buf, (int)n);
         }
         off += l;
