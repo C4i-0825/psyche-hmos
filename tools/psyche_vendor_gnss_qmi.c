@@ -19,7 +19,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
+#include <signal.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -144,6 +146,7 @@ static int g_utc_injected = 0;
 static int g_pos_injected = 0;
 static GnssLocation g_last_fix;
 static time_t g_last_fix_ts = 0;
+static int g_last_fix_src = 0;  /* 0 none, 1 GNSS, 2 network (Wi-Fi/BeaconDB) */
 static int g_qrtr_fd = -1;
 static uint32_t g_loc_node = 0;
 static uint32_t g_loc_port = 0;
@@ -290,6 +293,7 @@ static void handle_nmea_gga(const char *nmea) {
     s_nmea_fix_cnt++;
     g_last_fix = loc;
     g_last_fix_ts = time(NULL);
+    g_last_fix_src = 1;
     if (s_nmea_fix_cnt <= 5 || (s_nmea_fix_cnt % 30) == 0) {
         char msg[160];
         snprintf(msg, sizeof(msg), "NMEA_FIX #%u q=%d lat=%.6f lon=%.6f alt=%.1f acc=%.1f sats=%d hdop=%.1f",
@@ -365,6 +369,7 @@ static void handle_position_report(const uint8_t *p, uint16_t len) {
 
         g_last_fix = loc;
         g_last_fix_ts = time(NULL);
+        g_last_fix_src = 1;
         g_fix_count++;
         if (g_fix_count <= 5 || (g_fix_count % 30) == 0) {
             char msg[160];
@@ -837,6 +842,335 @@ static int ensure_qmi_connected(void) {
     return 0;
 }
 
+/* ---- Wi-Fi network-location fallback (no third-party API key required) ----
+ * BeaconDB (Mozilla MLS-compatible) has almost no Wi-Fi coverage in China, so the
+ * primary indoor source is a self-learned local AP database: whenever a REAL GNSS
+ * fix is available we bind the visible BSSIDs to that coordinate; indoors we do
+ * RSSI-weighted centroid over the known APs.  BeaconDB is only a fallback when the
+ * local DB has no match, and IP-fallback results (>5 km) are rejected. */
+#define WPA_CTRL_PATH "/data/service/el1/public/wifi/sockets/wpa/wlan0"
+#define WIFI_DB_PATH  "/data/local/tmp/psyche_wifi_apdb.txt"
+#define MAX_WIFI_APS  48
+
+typedef struct { char mac[18]; int rssi; } wifi_ap_t;
+typedef struct { char mac[18]; double lat, lon; float rssi; int hits; } wifi_db_ent_t;
+
+static wifi_db_ent_t g_wifi_db[MAX_WIFI_APS];
+static int g_wifi_db_n = 0;
+static pthread_mutex_t g_wifi_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int g_net_started = 0;
+static time_t g_last_beacon = 0;
+
+static int net_wpa_cmd(int fd, const struct sockaddr_un *srv, const char *cmd, char *out, size_t outsz) {
+    if (sendto(fd, cmd, strlen(cmd), 0, (const struct sockaddr *)srv, sizeof(*srv)) < 0) return -1;
+    ssize_t n = recv(fd, out, outsz - 1, 0);
+    if (n < 0) return -1;
+    out[n] = '\0';
+    return (int)n;
+}
+
+static int net_wifi_scan(wifi_ap_t *aps, int max) {
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un local, srv;
+    memset(&local, 0, sizeof(local));
+    local.sun_family = AF_UNIX;
+    snprintf(local.sun_path, sizeof(local.sun_path), "/data/local/tmp/wpa_net_%d", (int)getpid());
+    unlink(local.sun_path);
+    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) { close(fd); return -1; }
+    memset(&srv, 0, sizeof(srv));
+    srv.sun_family = AF_UNIX;
+    snprintf(srv.sun_path, sizeof(srv.sun_path), "%s", WPA_CTRL_PATH);
+    struct timeval tv = { 8, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    char buf[16384];
+    if (net_wpa_cmd(fd, &srv, "SCAN", buf, sizeof(buf)) < 0) goto fail;
+    sleep(4);
+    if (net_wpa_cmd(fd, &srv, "SCAN_RESULTS", buf, sizeof(buf)) < 0) goto fail;
+
+    int n = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line && n < max; line = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(line, "bssid", 5) == 0) continue;
+        char mac[20] = {0};
+        int freq = 0, sig = 0;
+        if (sscanf(line, "%17s\t%d\t%d", mac, &freq, &sig) != 3) continue;
+        if (strlen(mac) != 17) continue;
+        strncpy(aps[n].mac, mac, 17);
+        aps[n].mac[17] = 0;
+        aps[n].rssi = sig;
+        n++;
+    }
+    unlink(local.sun_path);
+    close(fd);
+    return n;
+fail:
+    unlink(local.sun_path);
+    close(fd);
+    return -1;
+}
+
+static void net_db_load(void) {
+    FILE *f = fopen(WIFI_DB_PATH, "r");
+    if (!f) return;
+    char line[160];
+    while (fgets(line, sizeof(line), f) && g_wifi_db_n < MAX_WIFI_APS) {
+        wifi_db_ent_t e;
+        memset(&e, 0, sizeof(e));
+        if (sscanf(line, "%17s %lf %lf %f %d", e.mac, &e.lat, &e.lon, &e.rssi, &e.hits) == 5 &&
+            strlen(e.mac) == 17 && e.lat > -90 && e.lat < 90 && e.lon > -180 && e.lon < 180)
+            g_wifi_db[g_wifi_db_n++] = e;
+    }
+    fclose(f);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "NETLOC: loaded %d known APs", g_wifi_db_n);
+    klog(msg);
+}
+
+static void net_db_save(void) {
+    FILE *f = fopen(WIFI_DB_PATH, "w");
+    if (!f) return;
+    for (int i = 0; i < g_wifi_db_n; i++) {
+        fprintf(f, "%s %.8f %.8f %.1f %d\n", g_wifi_db[i].mac, g_wifi_db[i].lat,
+                g_wifi_db[i].lon, g_wifi_db[i].rssi, g_wifi_db[i].hits);
+    }
+    fclose(f);
+}
+
+/* Learn AP positions from a trusted GNSS fix. */
+static void net_db_learn(const wifi_ap_t *aps, int n, double lat, double lon) {
+    pthread_mutex_lock(&g_wifi_lock);
+    int added = 0;
+    for (int i = 0; i < n; i++) {
+        int k = -1;
+        for (int j = 0; j < g_wifi_db_n; j++)
+            if (!strcmp(g_wifi_db[j].mac, aps[i].mac)) { k = j; break; }
+        if (k >= 0) {
+            wifi_db_ent_t *e = &g_wifi_db[k];
+            double w = 0.25;
+            e->lat = e->lat * (1.0 - w) + lat * w;
+            e->lon = e->lon * (1.0 - w) + lon * w;
+            e->rssi = e->rssi * 0.75f + (float)aps[i].rssi * 0.25f;
+            if (e->hits < 100000) e->hits++;
+        } else if (g_wifi_db_n < MAX_WIFI_APS) {
+            wifi_db_ent_t *e = &g_wifi_db[g_wifi_db_n++];
+            memset(e, 0, sizeof(*e));
+            strncpy(e->mac, aps[i].mac, 17);
+            e->mac[17] = 0;
+            e->lat = lat; e->lon = lon;
+            e->rssi = (float)aps[i].rssi;
+            e->hits = 1;
+            added++;
+        }
+    }
+    net_db_save();
+    pthread_mutex_unlock(&g_wifi_lock);
+    if (added) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "NETLOC: learned %d new APs from GNSS fix (db=%d)", added, g_wifi_db_n);
+        klog(msg);
+    }
+}
+
+/* RSSI-weighted centroid over locally known APs. Returns matched AP count. */
+static int net_db_estimate(const wifi_ap_t *aps, int n, double *lat, double *lon, float *acc) {
+    double sw = 0, slat = 0, slon = 0;
+    int matched = 0;
+    pthread_mutex_lock(&g_wifi_lock);
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < g_wifi_db_n; j++) {
+            if (strcmp(g_wifi_db[j].mac, aps[i].mac)) continue;
+            float w;
+            int r = aps[i].rssi;
+            if (r > -50) w = 8.0f;
+            else if (r > -60) w = 4.0f;
+            else if (r > -70) w = 2.0f;
+            else if (r > -80) w = 1.0f;
+            else w = 0.5f;
+            sw += w;
+            slat += g_wifi_db[j].lat * w;
+            slon += g_wifi_db[j].lon * w;
+            matched++;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_wifi_lock);
+    if (!matched || sw <= 0) return 0;
+    *lat = slat / sw;
+    *lon = slon / sw;
+    double base = matched >= 3 ? 30.0 : (matched == 2 ? 50.0 : 100.0);
+    *acc = (float)base;
+    return matched;
+}
+
+/* HTTPS POST via /system/bin/openssl s_client (no TLS library in this static adapter). */
+static int net_https_post(const char *host, const char *path, const char *json, char *resp, size_t respsz) {
+    int pin[2], pout[2];
+    if (pipe(pin) < 0 || pipe(pout) < 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pin[0], 0);
+        dup2(pout[1], 1);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) dup2(dn, 2);
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+        char conn[128];
+        snprintf(conn, sizeof(conn), "%s:443", host);
+        const char *cands[] = { "/system/bin/openssl", "/vendor/bin/openssl", "/compat/bin/openssl", "openssl" };
+        for (size_t i = 0; i < sizeof(cands)/sizeof(cands[0]); i++)
+            execlp(cands[i], "openssl", "s_client", "-quiet", "-connect", conn, "-servername", host, (char *)NULL);
+        _exit(127);
+    }
+    close(pin[0]); close(pout[1]);
+    if (pid < 0) { close(pin[1]); close(pout[0]); return -1; }
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+        "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: psyche-hmos/1.0\r\n"
+        "Accept: application/json\r\nContent-Type: application/json\r\n"
+        "Content-Length: %d\r\nConnection: close\r\n\r\n", path, host, (int)strlen(json));
+    (void)!write(pin[1], hdr, (size_t)hl);
+    (void)!write(pin[1], json, strlen(json));
+    close(pin[1]);
+
+    size_t total = 0;
+    time_t start = time(NULL);
+    while (total < respsz - 1) {
+        struct pollfd pfd = { .fd = pout[0], .events = POLLIN };
+        int pr = poll(&pfd, 1, 500);
+        if (pr <= 0) {
+            if (time(NULL) - start > 12) break;
+            int st = 0;
+            if (waitpid(pid, &st, WNOHANG) == pid) break;
+            continue;
+        }
+        ssize_t r = read(pout[0], resp + total, respsz - 1 - total);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    resp[total] = 0;
+    close(pout[0]);
+    int st = 0;
+    for (int i = 0; i < 20; i++) {
+        if (waitpid(pid, &st, WNOHANG) == pid) break;
+        usleep(100000);
+    }
+    if (total == 0) { kill(pid, SIGKILL); waitpid(pid, &st, 0); }
+    return (int)total;
+}
+
+/* BeaconDB fallback: reject IP-fallback / coarse (>5 km) results. */
+static int net_beacon_query(const wifi_ap_t *aps, int n, double *lat, double *lon, float *acc) {
+    char json[8192];
+    size_t off = 0;
+    off += (size_t)snprintf(json + off, sizeof(json) - off, "{\"considerIp\":false,\"wifiAccessPoints\":[");
+    for (int i = 0; i < n; i++)
+        off += (size_t)snprintf(json + off, sizeof(json) - off, "%s{\"macAddress\":\"%s\",\"signalStrength\":%d,\"age\":0}",
+                                i ? "," : "", aps[i].mac, aps[i].rssi);
+    off += (size_t)snprintf(json + off, sizeof(json) - off, "]}");
+    char resp[8192];
+    if (net_https_post("api.beacondb.net", "/v1/geolocate", json, resp, sizeof(resp)) <= 0) return 0;
+    char *body = strstr(resp, "\r\n\r\n");
+    if (body) body += 4; else body = resp;
+    char *plat = strstr(body, "\"lat\"");
+    char *plng = strstr(body, "\"lng\"");
+    char *pacc = strstr(body, "\"accuracy\"");
+    if (!plat || !plng || !pacc) return 0;
+    double la = 0, lo = 0; float ac = 0;
+    if (sscanf(plat, "\"lat\":%lf", &la) != 1) return 0;
+    if (sscanf(plng, "\"lng\":%lf", &lo) != 1) return 0;
+    if (sscanf(pacc, "\"accuracy\":%f", &ac) != 1) return 0;
+    if (ac <= 0 || ac > 5000.0f || la < -90 || la > 90 || lo < -180 || lo > 180) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "NETLOC: BeaconDB result too coarse (acc=%.0fm), ignored", ac);
+        klog(msg);
+        return 0;
+    }
+    *lat = la; *lon = lo; *acc = ac;
+    return 1;
+}
+
+static void net_report_fix(double lat, double lon, float acc, const char *src, int aps) {
+    GnssLocation loc;
+    memset(&loc, 0, sizeof(loc));
+    loc.size = sizeof(loc);
+    loc.fieldValidity = (1u << 0) | (1u << 4) | (1u << 5);
+    loc.latitude = lat;
+    loc.longitude = lon;
+    loc.horizontalAccuracy = acc;
+    loc.verticalAccuracy = acc * 1.5f;
+    loc.timeForFix = now_utc_ms();
+    loc.timeSinceBoot = now_boottime_ns();
+    loc.timeUncertainty = 0;
+
+    pthread_mutex_lock(&g_lock);
+    g_last_fix = loc;
+    g_last_fix_ts = time(NULL);
+    g_last_fix_src = 2;
+    int active = g_client_active;
+    void (*cb)(GnssLocation *) = g_cb.locationUpdate;
+    pthread_mutex_unlock(&g_lock);
+
+    static uint32_t s_net_fix = 0;
+    s_net_fix++;
+    if (s_net_fix <= 5 || (s_net_fix % 10) == 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "NETLOC_FIX #%u src=%s lat=%.6f lon=%.6f acc=%.1f aps=%d",
+                 s_net_fix, src, lat, lon, acc, aps);
+        klog(msg);
+    }
+    if (active && cb) cb(&loc);
+}
+
+static void *net_thread_fn(void *arg) {
+    (void)arg;
+    net_db_load();
+    wifi_ap_t aps[MAX_WIFI_APS];
+    for (;;) {
+        sleep(15);
+        pthread_mutex_lock(&g_lock);
+        int active = g_client_active;
+        GnssLocation fix = g_last_fix;
+        time_t fts = g_last_fix_ts;
+        int src = g_last_fix_src;
+        pthread_mutex_unlock(&g_lock);
+        if (!active && !g_running) continue;
+
+        int n = net_wifi_scan(aps, MAX_WIFI_APS);
+        if (n <= 0) continue;
+        time_t now = time(NULL);
+        int gnss_fresh = (fts > 0 && now - fts <= 20 && src == 1 && fix.horizontalAccuracy > 0 &&
+                          fix.horizontalAccuracy <= 60.0f);
+        if (gnss_fresh) {
+            net_db_learn(aps, n, fix.latitude, fix.longitude);
+            continue;
+        }
+        if (!active) continue;
+        if (fts > 0 && now - fts <= 15 && src == 1) continue; /* GNSS still good */
+
+        double lat = 0, lon = 0;
+        float acc = 0;
+        int matched = net_db_estimate(aps, n, &lat, &lon, &acc);
+        if (matched > 0) {
+            net_report_fix(lat, lon, acc, "localdb", matched);
+            continue;
+        }
+        if (now - g_last_beacon > 120) {
+            g_last_beacon = now;
+            if (net_beacon_query(aps, n, &lat, &lon, &acc))
+                net_report_fix(lat, lon, acc, "beacondb", n);
+        }
+    }
+    return NULL;
+}
+
+static void netloc_start(void) {
+    if (g_net_started) return;
+    g_net_started = 1;
+    pthread_t t;
+    if (pthread_create(&t, NULL, net_thread_fn, NULL) == 0) pthread_detach(t);
+}
+
 /* ---- GnssVendorInterface callbacks ---- */
 
 static int psyche_enable_gnss(GnssCallbackStruct *callbacks) {
@@ -848,6 +1182,7 @@ static int psyche_enable_gnss(GnssCallbackStruct *callbacks) {
     ensure_qmi_connected();
     g_enabled = 1;
     pthread_mutex_unlock(&g_lock);
+    netloc_start();
     /* Never invoke HDI callbacks synchronously inside enableGnss: GnssInterfaceImpl holds g_mutex! */
     return 0;
 }
