@@ -358,6 +358,13 @@ int main(int argc, char **argv) {
     size_t off = 0;
     uint64_t mask = 0x01 | 0x02 | 0x04 | 0x80 | 0x100 | (1ULL << 17) | (1ULL << 26);
     off = append_tlv(pl, off, 0x01, &mask, 8);
+    /* Client String ID + Client Type (AFW=1) + notification: required on SDX55M Gen9,
+     * otherwise SET_ENGINE_LOCK / START fail (0x005e / 0x002e) and engine stays off. */
+    uint32_t client_type_afw = 1;
+    uint8_t notif = 1;
+    off = append_tlv(pl, off, 0x10, "TEST", 4);
+    off = append_tlv(pl, off, 0x11, &client_type_afw, 4);
+    off = append_tlv(pl, off, 0x12, &notif, 1);
     send_qmi(s, node, port, 1, QMI_LOC_REG_EVENTS_REQ, pl, (uint16_t)off);
 
     /* 1a. Enable ALL NMEA sentence types including BDS/GLONASS: QMI_LOC_SET_NMEA_TYPES_REQ (0x003E) */

@@ -128,6 +128,7 @@ struct __attribute__((packed)) qmi_hdr {
 #define QMI_LOC_SET_ENGINE_LOCK_REQ      0x003A
 #define QMI_LOC_SET_NMEA_TYPES_REQ       0x003E
 #define QMI_LOC_SET_OPERATION_MODE_REQ   0x004A
+#define QMI_LOC_INJECT_XTRA_DATA_REQ     0x00A7
 #define QMI_DMS_GET_OPERATING_MODE_REQ   0x002D
 #define QMI_DMS_SET_OPERATING_MODE_REQ   0x002E
 
@@ -411,6 +412,150 @@ static void *rx_thread_fn(void *arg) {
     return NULL;
 }
 
+/* Blocking QMI request/response on the existing QMI_LOC client socket.
+ * Only used during ensure_qmi_connected() BEFORE the rx thread is started.
+ * Returns 0 on success, -1 on QMI error (err_out set), -2 on timeout/send fail. */
+static int qmi_cmd_sync(int s, uint32_t node, uint32_t port, uint16_t msg_id,
+                        const uint8_t *pl, uint16_t plen, int timeout_ms, uint16_t *err_out) {
+    if (err_out) *err_out = 0;
+    uint16_t txn = g_txn++;
+    uint8_t pkt[1536];
+    if ((size_t)plen + sizeof(struct qmi_hdr) > sizeof(pkt)) return -2;
+    struct qmi_hdr h = { .type = 0, .txn_id = txn, .msg_id = msg_id, .len = plen };
+    memcpy(pkt, &h, sizeof(h));
+    if (plen) memcpy(pkt + sizeof(h), pl, plen);
+    struct sockaddr_qrtr dst = { .sq_family = AF_QIPCRTR, .sq_node = node, .sq_port = port };
+    if (sendto(s, pkt, sizeof(h) + plen, 0, (struct sockaddr *)&dst, sizeof(dst)) <= 0) return -2;
+
+    int waited = 0;
+    while (waited < timeout_ms) {
+        struct pollfd pfd = { .fd = s, .events = POLLIN };
+        int pr = poll(&pfd, 1, 100);
+        waited += 100;
+        if (pr <= 0) continue;
+        uint8_t rx[2048];
+        ssize_t n = recv(s, rx, sizeof(rx), 0);
+        if (n < (ssize_t)sizeof(struct qmi_hdr)) continue;
+        struct qmi_hdr *rh = (struct qmi_hdr *)rx;
+        if (rh->type != 2 || rh->txn_id != txn || rh->msg_id != msg_id) continue;
+        const uint8_t *body = rx + sizeof(struct qmi_hdr);
+        uint16_t blen = rh->len;
+        if ((size_t)n < sizeof(struct qmi_hdr) + blen) blen = (uint16_t)(n - sizeof(struct qmi_hdr));
+        size_t off = 0;
+        while (off + 3 <= blen) {
+            uint8_t t = body[off];
+            uint16_t l;
+            memcpy(&l, body + off + 1, 2);
+            off += 3;
+            if (off + l > blen) break;
+            if (t == 0x02 && l >= 4) {
+                uint16_t result = 0, err = 0;
+                memcpy(&result, body + off, 2);
+                memcpy(&err, body + off + 2, 2);
+                if (err_out) *err_out = err;
+                return (result == 0 && err == 0) ? 0 : -1;
+            }
+            off += l;
+        }
+        return 0; /* response without result TLV: treat as accepted */
+    }
+    return -2;
+}
+
+/* Inject an offline XTRA3 database via QMI_LOC Inject Xtra Data (0x00A7).
+ * Part numbers are 1-based on SDX55M; max part data is 1024 bytes. */
+static void inject_xtra_file(int s, uint32_t node, uint32_t port) {
+    const char *cands[] = {
+        "/compat/firmware/xtra3grc.bin",
+        "/data/local/tmp/xtra3grc.bin",
+        "/data/local/tmp/xtra3grc_new.bin",
+    };
+    /* NOTE: filesystem mtimes are unreliable on this port (busybox vs musl clocks differ),
+     * so do not filter by age here: prefer the canonical refreshed copy and fall back. */
+    time_t now = time(NULL);
+    const char *picked = NULL;
+    FILE *f = NULL;
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        struct stat st;
+        if (stat(cands[i], &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 2000) continue;
+        FILE *tf = fopen(cands[i], "rb");
+        if (!tf) continue;
+        f = tf;
+        picked = cands[i];
+        break;
+    }
+    time_t best_age = 0;
+    if (f) {
+        struct stat st;
+        if (stat(picked, &st) == 0) {
+            best_age = now - st.st_mtime;
+            if (best_age < 0) best_age = 0;
+        }
+    }
+    if (!f) {
+        klog("XTRA: no fresh xtra3grc.bin found (skipped)");
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long szl = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (szl < 2000 || szl > 1024 * 1024) {
+        fclose(f);
+        klog("XTRA: file size invalid (skipped)");
+        return;
+    }
+    size_t sz = (size_t)szl;
+    uint8_t *data = malloc(sz);
+    if (!data || fread(data, 1, sz, f) != sz) {
+        if (data) free(data);
+        fclose(f);
+        klog("XTRA: read failed (skipped)");
+        return;
+    }
+    fclose(f);
+
+    const int part_size = 1024;
+    int total_parts = (int)((sz + (size_t)part_size - 1) / (size_t)part_size);
+    char msg[160];
+    snprintf(msg, sizeof(msg), "XTRA: injecting %s size=%zu parts=%d age=%ldh",
+             picked, sz, total_parts, (long)(best_age / 3600));
+    klog(msg);
+
+    int ok = 0;
+    for (int i = 0; i < total_parts; i++) {
+        size_t start = (size_t)i * (size_t)part_size;
+        size_t clen = sz - start;
+        if (clen > (size_t)part_size) clen = (size_t)part_size;
+        uint8_t tmp[1026];
+        uint16_t l16 = (uint16_t)clen;
+        memcpy(tmp, &l16, 2);
+        memcpy(tmp + 2, data + start, clen);
+
+        uint8_t pl[1200];
+        size_t off = 0;
+        uint32_t total_size = (uint32_t)sz;
+        uint16_t total_parts16 = (uint16_t)total_parts;
+        uint16_t part_num = (uint16_t)(i + 1); /* 1-based */
+        off = append_tlv(pl, off, 0x01, &total_size, 4);
+        off = append_tlv(pl, off, 0x02, &total_parts16, 2);
+        off = append_tlv(pl, off, 0x03, &part_num, 2);
+        off = append_tlv(pl, off, 0x04, tmp, (uint16_t)(2 + clen));
+
+        uint16_t err = 0;
+        int rc = qmi_cmd_sync(s, node, port, QMI_LOC_INJECT_XTRA_DATA_REQ, pl, (uint16_t)off, 2000, &err);
+        if (rc != 0) {
+            snprintf(msg, sizeof(msg), "XTRA: part %d/%d failed rc=%d err=0x%04x", i + 1, total_parts, rc, err);
+            klog(msg);
+            break;
+        }
+        ok++;
+        usleep(10000);
+    }
+    free(data);
+    snprintf(msg, sizeof(msg), "XTRA: injected %d/%d parts ok", ok, total_parts);
+    klog(msg);
+}
+
 static void *inject_coarse_pos_thread(void *arg) {
     (void)arg;
     /* Fetch city-level coarse lat/lon via IP solely to assist SDX55M Doppler search (horUnc=25km).
@@ -459,7 +604,7 @@ static void *inject_coarse_pos_thread(void *arg) {
         off = append_tlv(pl, off, 0x12, &hunc, 4);
         off = append_tlv(pl, off, 0x13, &hconf, 1);
         if (utc_ms > 1700000000000ULL) {
-            off = append_tlv(pl, off, 0x1A, &utc_ms, 8);
+            off = append_tlv(pl, off, 0x1B, &utc_ms, 8); /* UTC Timestamp is TLV 0x1B (0x1A is Altitude Source) */
         }
         send_qmi(s, node, port, QMI_LOC_INJECT_POSITION_REQ, pl, (uint16_t)off);
         g_pos_injected = 1;
@@ -553,11 +698,22 @@ static int ensure_qmi_connected(void) {
     /* Ensure modem is ONLINE (not LPM/OFFLINE) so RF/GNSS front-end is active */
     ensure_dms_online();
 
-    /* Register events: POS(0x1) | SV(0x2) | NMEA(0x4) | ENGINE(0x80) | FIX_SESSION(0x100) */
+    /* Register events: POS(0x1) | SV(0x2) | NMEA(0x4) | ENGINE(0x80) | FIX_SESSION(0x100).
+     * Client String ID (0x10) + Client Type (0x11, AFW=1) + notification flag (0x12) are REQUIRED
+     * on this SDX55M Gen9 LOC firmware: without them SET_ENGINE_LOCK / START fail with
+     * 0x005e/0x002e or SESSION_OWNERSHIP and the engine never starts. */
     uint8_t pl[64];
     uint64_t mask = 0x01 | 0x02 | 0x04 | 0x80 | 0x100;
+    uint32_t ctype = 1; /* AFW */
+    uint8_t notif = 1;
     size_t off = append_tlv(pl, 0, 0x01, &mask, 8);
-    send_qmi(s, node, port, QMI_LOC_REG_EVENTS_REQ, pl, (uint16_t)off);
+    off = append_tlv(pl, off, 0x10, "PSYC", 4);
+    off = append_tlv(pl, off, 0x11, &ctype, 4);
+    off = append_tlv(pl, off, 0x12, &notif, 1);
+    uint16_t reg_err = 0;
+    int reg_rc = qmi_cmd_sync(s, node, port, QMI_LOC_REG_EVENTS_REQ, pl, (uint16_t)off, 2000, &reg_err);
+    snprintf(msg, sizeof(msg), "REG_EVENTS rc=%d err=0x%04x", reg_rc, reg_err);
+    klog(msg);
 
     /* Enable all NMEA sentence types (GPS + GLO + BDS + GAL) */
     uint32_t nmea_all = 0x00FFFFFF;
@@ -579,6 +735,10 @@ static int ensure_qmi_connected(void) {
 
     /* Inject current UTC time ONLY if wall clock is synced (after 2023; pre-1980 underflows GPS week!) */
     maybe_inject_utc(s, node, port);
+    usleep(120000);
+
+    /* Inject fresh XTRA3 predicted orbits so acquisition does not need ephemeris download */
+    inject_xtra_file(s, node, port);
 
     usleep(200000);
 
