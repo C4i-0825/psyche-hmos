@@ -83,8 +83,10 @@ if [ -e /sys/kernel/boot_adsp/boot ] && [ -f /compat/firmware/adsp.mdt ]; then
   ) >/data/local/tmp/psyche-adsp-boot.log 2>&1 &
 fi
 
-echo "[psyche-desktop] Creating /dev/rtc0 node if missing (PM8150 RTC)..."
-if [ ! -e /dev/rtc0 ] && [ -f /sys/class/rtc/rtc0/dev ]; then
+echo "[psyche-desktop] Restoring offline hardware RTC time (PM8150 rtc0 + offset)..."
+if [ -x /compat/bin/psyche-rtc-sync.sh ]; then
+  /compat/bin/psyche-rtc-sync.sh
+elif [ ! -e /dev/rtc0 ] && [ -f /sys/class/rtc/rtc0/dev ]; then
   rdev="$($B cat /sys/class/rtc/rtc0/dev 2>/dev/null)"
   [ -n "$rdev" ] && $B mknod /dev/rtc0 c "${rdev%:*}" "${rdev#*:}" 2>/dev/null && $B chmod 0666 /dev/rtc0
 fi
@@ -140,10 +142,29 @@ while [ "$i" -lt 16 ]; do
 done
 echo 1600 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
 tlog "early display wake requested"
-# NOTE: bootanimation is NOT started here. On cold boot the panel/DSI is not truly
-# scanning out yet at this point (frames play invisibly and the video ends on a black
-# holding surface). It is started once at the desktop+audio-ready point below, which
-# is verified visible on real hardware, then stopped after the full 8.02s video.
+
+# Start audio_server early so bootanimation plays immediately with sound right after
+# entering HarmonyOS from the dual-boot menu, then freeze on the final logo frame
+# (SIGSTOP) until lockscreen/desktop is completely ready.
+$P set psyche.debug.start.audio true
+$B sleep 1
+$P set psyche.debug.start.bootanim false
+$B usleep 200000
+$P set psyche.debug.start.bootanim true
+(
+  j=0
+  while [ "$j" -lt 30 ]; do
+    $B pidof bootanimation >/dev/null 2>&1 && break
+    j=$((j+1)); $B usleep 100000
+  done
+  BPID=$($B pidof bootanimation 2>/dev/null)
+  if [ -n "$BPID" ]; then
+    $B sleep 6
+    $B usleep 800000
+    # Freeze bootanimation on its final HarmonyOS logo frame until desktop is ready
+    $B kill -STOP $BPID 2>/dev/null || true
+  fi
+) >/dev/null 2>&1 &
 
 if [ -e /sys/kernel/cnss/fs_ready ]; then
   echo "[psyche-desktop] Waiting for QCA6390 wlan0 netdev (up to 22s)..."
@@ -185,35 +206,12 @@ $P set psyche.debug.display.wake true
 $B sleep 2
 echo 1600 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
 
-echo "[psyche-desktop] Starting audio_server + web + aw8697 crisp haptics (keeping normal lockscreen UI)..."
-$P set psyche.debug.start.audio true
-$B sleep 2
-i=0
-while [ "$i" -lt 10 ]; do
-  $B pidof audio_server >/dev/null 2>&1 && break
-  i=$((i+1)); $B usleep 300000
-done
-
-# Desktop + audio are ready and the panel is genuinely awake: this is the verified-visible
-# point for bootanimation. The video is 8.02s; after it ends naturally bootanimation keeps
-# a black fullscreen surface alive, so we stop it explicitly just before the end to fall
-# straight back to the lockscreen/desktop.
+echo "[psyche-desktop] Desktop/lockscreen ready — releasing frozen bootanimation..."
 tlog "wms=$wms lck=$lck dpms=$($B cat /sys/class/drm/card0-DSI-1/dpms 2>/dev/null) bl=$($B cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null)"
+BPID=$($B pidof bootanimation 2>/dev/null)
+[ -n "$BPID" ] && $B kill -CONT $BPID 2>/dev/null || true
 $P set psyche.debug.start.bootanim false
-$B usleep 300000
-$P set psyche.debug.start.bootanim true
-i=0
-while [ "$i" -lt 25 ]; do
-  $B pidof bootanimation >/dev/null 2>&1 && break
-  i=$((i+1)); $B usleep 100000
-done
-tlog "bootanim started after ${i}00ms"
-if $B pidof bootanimation >/dev/null 2>&1; then
-  $B sleep 7
-  $B usleep 700000
-fi
-$P set psyche.debug.start.bootanim false
-$B sleep 1
+$B usleep 400000
 tlog "bootanim stopped dpms=$($B cat /sys/class/drm/card0-DSI-1/dpms 2>/dev/null) bl=$($B cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null)"
 if [ -d /data/service/el1/public/cert_manager_service ]; then
   $B chown -R 3515:3515 /data/service/el1/public/cert_manager_service 2>/dev/null || true
@@ -285,6 +283,10 @@ $B sleep 1
 echo "[psyche-desktop] Starting CollaborationFwk + deviceprofile + usb_service..."
 $P set psyche.debug.start.collab true
 $B sleep 2
+if [ -x /compat/bin/psyche-start-camera.sh ]; then
+  echo "[psyche-desktop] Starting rear+front camera stack (CamX HAL3 + Camera HDI + SA:3008)..."
+  /compat/bin/psyche-start-camera.sh >/dev/null 2>&1 &
+fi
 # Refresh IME process after SceneBoard is up so softKeyboard1 binds a valid WMS session
 $B kill $($B pidof com.huawei.hmos.inputmethod:inputMethod 2>/dev/null) 2>/dev/null || true
 

@@ -1,0 +1,13 @@
+{
+    "process": "i18n_service",
+    "systemability": [
+        {
+            "name": 1602,
+            "libpath": "libi18n_sa.z.so",
+            "run-on-create": true,
+            "distributed": false,
+            "dump_level": 1,
+            "min_hdi_proxy_version": []
+        }
+    ]
+}
