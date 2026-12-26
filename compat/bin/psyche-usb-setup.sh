@@ -168,3 +168,19 @@ if [ ! -e /dev/mtp_usb ] && [ -r /sys/class/misc/mtp_usb/dev ]; then
 fi
 [ -e /dev/mtp_usb ] && $B chmod 0666 /dev/mtp_usb 2>/dev/null || true
 log "Done. UDC=$(cat "$G/UDC" 2>/dev/null)"
+
+# Start USB rebind watchdog: on USB unplug the OS clears gadget UDC, so this
+# re-binds UDC when it becomes empty so re-plug enumerates without a reboot.
+if [ -f /tmp/psyche-usb-rebind.pid ]; then
+  oldrb="$($B cat /tmp/psyche-usb-rebind.pid 2>/dev/null)"
+  [ -n "$oldrb" ] && $B kill -KILL "$oldrb" 2>/dev/null || true
+  $B rm -f /tmp/psyche-usb-rebind.pid
+fi
+if [ -f /compat/bin/psyche-usb-rebind.sh ]; then
+  ( while true; do
+      $B sh /compat/bin/psyche-usb-rebind.sh
+      $B sleep 1
+    done ) >/dev/null 2>&1 </dev/null &
+  echo $! > /tmp/psyche-usb-rebind.pid
+  log "Started USB rebind watchdog (pid=$!)"
+fi

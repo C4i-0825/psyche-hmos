@@ -429,14 +429,40 @@ int main(int argc, char **argv) {
                         cnt = svbuf[0];
                         if (cnt > 0 && svl >= 1 + 28) {
                             int esz = (svl - 1) / cnt;
+                            int nz = 0;
+                            int shown = 0;
                             for (int i = 0; i < cnt && 1 + (i + 1) * esz <= svl; i++) {
+                                const uint8_t *ep = svbuf + 1 + i * esz;
                                 float snr = 0;
-                                if (esz >= 28) memcpy(&snr, svbuf + 1 + i * esz + 24, 4);
+                                if (esz >= 28) memcpy(&snr, ep + 24, 4);
+                                if (snr > 0.1f) nz++;
                                 if (snr > maxcn0) maxcn0 = snr;
+                                if (shown < 6) {
+                                    uint32_t valid = 0, sys = 0, sst = 0;
+                                    uint16_t sid = 0;
+                                    uint8_t health = 0, nav = 0;
+                                    float elev = 0, azim = 0;
+                                    if (esz >= 28) {
+                                        memcpy(&valid, ep + 0, 4);
+                                        memcpy(&sys, ep + 4, 4);
+                                        memcpy(&sid, ep + 8, 2);
+                                        health = ep[10];
+                                        memcpy(&sst, ep + 11, 4);
+                                        nav = ep[15];
+                                        memcpy(&elev, ep + 16, 4);
+                                        memcpy(&azim, ep + 20, 4);
+                                    }
+                                    printf("[SVd] sys=%u id=%u snr=%.1f el=%.0f az=%.0f st=0x%x v=0x%x h=%u nav=%u\n",
+                                           (unsigned)sys, (unsigned)sid, snr, elev, azim,
+                                           (unsigned)sst, (unsigned)valid, (unsigned)health, (unsigned)nav);
+                                    shown++;
+                                }
                             }
+                            printf("[SV] count=%d nz=%d max_cn0=%.1f esz=%d\n", cnt, nz, maxcn0, esz);
+                        } else {
+                            printf("[SV] count=%d rawlen=%d\n", cnt, svl);
                         }
                     }
-                    printf("[SV] count=%d max_cn0=%.1f\n", cnt, maxcn0);
                 } else if (h->msg_id == MSG_LOC_NMEA_IND) {
                     uint8_t tmp[256];
                     int l = parse_tlv(body, blen, 0x01, tmp, sizeof(tmp) - 1);
