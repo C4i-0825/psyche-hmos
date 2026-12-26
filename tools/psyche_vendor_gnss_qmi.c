@@ -589,6 +589,14 @@ static void *inject_coarse_pos_thread(void *arg) {
     double lat = 0.0, lon = 0.0;
     if (sscanf(body, "%lf\n%lf", &lat, &lon) != 2) return NULL;
     if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0 || (lat == 0.0 && lon == 0.0)) return NULL;
+    /* IP geolocation is city-level and can be wildly wrong behind proxies/VPN.
+     * Only use it in mainland China, and advertise a very loose 200 km
+     * uncertainty: a wrong city would otherwise mislead initial Doppler search
+     * and the chip would see CN0=0 for every satellite. */
+    if (lat < 18.0 || lat > 54.0 || lon < 73.0 || lon > 136.0) {
+        klog("Coarse assist pos from IP outside China, skipping position injection");
+        return NULL;
+    }
 
     int s = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
     if (s < 0) return NULL;
@@ -596,8 +604,8 @@ static void *inject_coarse_pos_thread(void *arg) {
     if (lookup_qmi_loc(s, &node, &port) == 0) {
         uint8_t pl[96];
         size_t off = 0;
-        float hunc = 25000.0f; /* 25 km coarse assistance */
-        uint8_t hconf = 50;
+        float hunc = 200000.0f; /* 200 km: IP geo is city-level and may be off; keep Doppler search wide */
+        uint8_t hconf = 20;
         uint64_t utc_ms = (uint64_t)now_utc_ms();
         off = append_tlv(pl, off, 0x10, &lat, 8);
         off = append_tlv(pl, off, 0x11, &lon, 8);
@@ -609,7 +617,7 @@ static void *inject_coarse_pos_thread(void *arg) {
         send_qmi(s, node, port, QMI_LOC_INJECT_POSITION_REQ, pl, (uint16_t)off);
         g_pos_injected = 1;
         char msg[128];
-        snprintf(msg, sizeof(msg), "Injected coarse assist pos (%.2f, %.2f, unc=25km) into QMI_LOC", lat, lon);
+        snprintf(msg, sizeof(msg), "Injected coarse assist pos (%.2f, %.2f, unc=200km, conf=20) into QMI_LOC", lat, lon);
         klog(msg);
     }
     close(s);
