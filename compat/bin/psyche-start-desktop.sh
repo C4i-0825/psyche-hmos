@@ -136,18 +136,13 @@ while [ "$i" -lt 16 ]; do
   i=$((i+1)); $B usleep 500000
 done
 echo 1600 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+# dpms becomes "On" ~0.2s before the kernel actually commits dsi_display_set_mode;
+# give the display path a moment so the first bootanimation start does not die early.
+$B usleep 1500000
 $P set psyche.debug.start.bootanim true
-# Keep retrying (param toggle) if bootanimation dies immediately because the display
-# or GPU path is not ready yet; stop once it stays alive.
-i=0
-while [ "$i" -lt 10 ]; do
-  $B usleep 600000
-  $B pidof bootanimation >/dev/null 2>&1 && break
-  $P set psyche.debug.start.bootanim false
-  $B usleep 200000
-  $P set psyche.debug.start.bootanim true
-  i=$((i+1))
-done
+# If it died immediately, a desktop-ready retry below will start it again.
+$B usleep 1000000
+$B pidof bootanimation >/dev/null 2>&1 || $P set psyche.debug.start.bootanim false
 
 if [ -e /sys/kernel/cnss/fs_ready ]; then
   echo "[psyche-desktop] Waiting for QCA6390 wlan0 netdev (up to 22s)..."
@@ -187,13 +182,32 @@ done
 echo "[psyche-desktop] Waking logical display via powermgr (power-shell wakeup -> SCBScreenLock)..."
 $P set psyche.debug.display.wake true
 $B sleep 2
-$P set psyche.debug.start.bootanim false
-$B sleep 1
 echo 1600 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
 
 echo "[psyche-desktop] Starting audio_server + web + aw8697 crisp haptics (keeping normal lockscreen UI)..."
 $P set psyche.debug.start.audio true
 $B sleep 2
+i=0
+while [ "$i" -lt 10 ]; do
+  $B pidof audio_server >/dev/null 2>&1 && break
+  i=$((i+1)); $B usleep 300000
+done
+
+# Desktop + audio are ready now: this is the proven-working point for bootanimation
+# (manual param set works here). If the early start at boot did not survive, play it now.
+if ! $B pidof bootanimation >/dev/null 2>&1; then
+  $P set psyche.debug.start.bootanim false
+  $B usleep 300000
+  $P set psyche.debug.start.bootanim true
+  i=0
+  while [ "$i" -lt 10 ]; do
+    $B usleep 400000
+    $B pidof bootanimation >/dev/null 2>&1 && break
+    i=$((i+1))
+  done
+  $B sleep 4
+fi
+$P set psyche.debug.start.bootanim false
 if [ -d /data/service/el1/public/cert_manager_service ]; then
   $B chown -R 3515:3515 /data/service/el1/public/cert_manager_service 2>/dev/null || true
 fi
