@@ -54,7 +54,11 @@ def build_cpio_newc(entries):
         ino += 1
     # TRAILER!!!
     tb = b"TRAILER!!!\x00"
-    hdr = f"070701000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000{len(tb):08x}00000000".encode("ascii")
+    hdr = (
+        f"070701000000000000000000000000000000000000000100000000"
+        f"0000000000000000000000000000000000000000{len(tb):08x}00000000"
+    ).encode("ascii")
+    assert len(hdr) == 110, f"Bad trailer hdr len: {len(hdr)}"
     out.extend(hdr)
     out.extend(tb)
     while len(out) % 4:

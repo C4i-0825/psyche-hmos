@@ -110,6 +110,45 @@ while [ "$i" -lt 12 ]; do
   i=$((i+1)); $B sleep 1
 done
 
+echo "[psyche-desktop] Starting powermgr early (SA:3301 + SA:3302 Battery + SA:3308 DisplayPowerMgr) for bootanimation..."
+$P set psyche.debug.start.powermgr true
+i=0
+while [ "$i" -lt 15 ]; do
+  /compat/bin/native_sa_check 3301 >/dev/null 2>&1 && /compat/bin/native_sa_check 3302 >/dev/null 2>&1 && /compat/bin/native_sa_check 3308 >/dev/null 2>&1 && break
+  i=$((i+1)); $B sleep 1
+done
+
+echo "[psyche-desktop] Waiting for media_service (SA:3002) + av_codec_service (SA:3011) before bootanimation..."
+i=0
+while [ "$i" -lt 10 ]; do
+  /compat/bin/native_sa_check 3002 >/dev/null 2>&1 && /compat/bin/native_sa_check 3011 >/dev/null 2>&1 && break
+  i=$((i+1)); $B sleep 1
+done
+
+echo "[psyche-desktop] Waking logical display & starting HarmonyOS bootanimation..."
+$P set psyche.debug.display.wake true
+# Wait until DSI actually leaves DPMS Off: starting bootanimation while the panel is
+# still off makes it exit before drawing a frame (observed 2026-12-26 cold boot).
+i=0
+while [ "$i" -lt 16 ]; do
+  dpms="$($B cat /sys/class/drm/card0-DSI-1/dpms 2>/dev/null)"
+  [ "$dpms" = "On" ] && break
+  i=$((i+1)); $B usleep 500000
+done
+echo 1600 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+$P set psyche.debug.start.bootanim true
+# Keep retrying (param toggle) if bootanimation dies immediately because the display
+# or GPU path is not ready yet; stop once it stays alive.
+i=0
+while [ "$i" -lt 10 ]; do
+  $B usleep 600000
+  $B pidof bootanimation >/dev/null 2>&1 && break
+  $P set psyche.debug.start.bootanim false
+  $B usleep 200000
+  $P set psyche.debug.start.bootanim true
+  i=$((i+1))
+done
+
 if [ -e /sys/kernel/cnss/fs_ready ]; then
   echo "[psyche-desktop] Waiting for QCA6390 wlan0 netdev (up to 22s)..."
   i=0
@@ -133,14 +172,6 @@ fi
 echo "[psyche-desktop] Starting netstack (netsysnative + netmanager)..."
 $P set psyche.debug.start.netstack true
 
-echo "[psyche-desktop] Starting powermgr (SA:3301 + SA:3302 Battery + SA:3308 DisplayPowerMgr)..."
-$P set psyche.debug.start.powermgr true
-i=0
-while [ "$i" -lt 15 ]; do
-  /compat/bin/native_sa_check 3301 >/dev/null 2>&1 && /compat/bin/native_sa_check 3302 >/dev/null 2>&1 && /compat/bin/native_sa_check 3308 >/dev/null 2>&1 && break
-  i=$((i+1)); $B sleep 1
-done
-
 echo "[psyche-desktop] Starting foundation (BMS + AMS + WMS + CES + SceneBoard)..."
 $P set psyche.debug.start.screen true
 
@@ -155,7 +186,9 @@ done
 
 echo "[psyche-desktop] Waking logical display via powermgr (power-shell wakeup -> SCBScreenLock)..."
 $P set psyche.debug.display.wake true
-$B sleep 3
+$B sleep 2
+$P set psyche.debug.start.bootanim false
+$B sleep 1
 echo 1600 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
 
 echo "[psyche-desktop] Starting audio_server + web + aw8697 crisp haptics (keeping normal lockscreen UI)..."
@@ -197,8 +230,12 @@ if [ ! -s /data/vendor/bluetooth/btmac.txt ]; then
 fi
 $P set vendor.setup_mpxx_dir_mode success 2>/dev/null || true
 
-echo "[psyche-desktop] Starting wireless hdcd (TCP port 5555) + QCA6390 Bluetooth (SA:1130)..."
-$P set psyche.debug.start.hdcd true
+echo "[psyche-desktop] Starting composite USB (USB+TCP hdcd + MTP + ACM) + QCA6390 Bluetooth (SA:1130)..."
+if [ -x /compat/bin/psyche-usb-setup.sh ]; then
+  /compat/bin/psyche-usb-setup.sh &
+else
+  $P set psyche.debug.start.hdcd true
+fi
 : > /data/local/tmp/sheng-bluetooth-hdi.txt
 $B chmod 0666 /data/local/tmp/sheng-bluetooth-hdi.txt
 $P set psyche.debug.start.bluetooth true

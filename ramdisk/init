@@ -26,6 +26,18 @@ if /bin/busybox mount -t binder binder /dev/binderfs 2>/dev/null; then
 fi
 /bin/busybox chmod 0666 /dev/access_token_id 2>/dev/null || true
 
+# 0) Interactive DRM/KMS Dual-Boot Menu (HarmonyOS NEXT / Android Slot A / Fastboot)
+if [ -x /bin/psyche_bootmenu ]; then
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    /bin/busybox mdev -s 2>/dev/null || true
+    [ -c /dev/dri/card0 ] && break
+    /bin/busybox usleep 300000
+  done
+  if [ -c /dev/dri/card0 ]; then
+    /bin/psyche_bootmenu || true
+  fi
+fi
+
 # 1) Wait up to 10s for UFS sda37
 HMOS_DEV=""
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -121,12 +133,14 @@ if [ "$MOUNT_OK" = "1" ] && [ -f /hmos-store/images/system.img ]; then
       /bin/busybox mkdir -p "/hmos-root/$sub"
       /bin/busybox mount --bind "/hmos-lower/$sub" "/hmos-root/$sub" 2>>"$LOGFILE" || true
     done
-    /bin/busybox mkdir -p /hmos-root/data /hmos-root/compat /hmos-root/proc /hmos-root/sys /hmos-root/dev /hmos-root/mnt /hmos-root/storage /hmos-root/metadata /hmos-root/log
+    /bin/busybox mkdir -p /hmos-root/data /hmos-root/compat /hmos-root/proc /hmos-root/sys /hmos-root/dev /hmos-root/mnt /hmos-root/storage /hmos-root/metadata /hmos-root/log /hmos-root/config
     /bin/busybox mount --bind /hmos-store/data /hmos-root/data 2>>"$LOGFILE"
     /bin/busybox mount --bind /hmos-store/compat /hmos-root/compat 2>>"$LOGFILE"
     /bin/busybox mount --bind /proc /hmos-root/proc
     /bin/busybox mount --bind /sys /hmos-root/sys
     /bin/busybox mount --bind /dev /hmos-root/dev
+    /bin/busybox mount --bind /sys/kernel/config /hmos-root/config 2>>"$LOGFILE" || true
+    /bin/busybox mount --bind /sys/kernel/config /hmos-root/sys/kernel/config 2>>"$LOGFILE" || true
     /bin/busybox mount -t tmpfs -o mode=0755,size=64m tmpfs /hmos-root/mnt
     /bin/busybox mount -t tmpfs -o mode=0755,size=64m tmpfs /hmos-root/storage
     /bin/busybox mount -t tmpfs -o mode=0755,size=16m tmpfs /hmos-root/metadata
