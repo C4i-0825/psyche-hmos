@@ -339,6 +339,316 @@ static int open_sde(int flags, int *created_tmp) {
     return -1;
 }
 
+/* ---- Qualcomm A/B slot metadata (GPT) handling ----
+ *
+ * Facts verified on Xiaomi 12X (psyche), UFS LUN4 = /dev/sde (4096-byte sectors):
+ *  - The active slot is recorded TWICE and both copies must agree, otherwise
+ *    ABL refuses to boot with "Failed to load/authenticate boot image: Device Error":
+ *      1) GPT partition attribute bits 48..55 of every slotted partition:
+ *           bits 0..1 : priority
+ *           bit  2    : active (bit 50)     -> 0x04 in byte6
+ *           bits 3..5 : boot tries
+ *           bit  6    : boot successful     -> 0x40
+ *           bit  7    : unbootable          -> 0x80
+ *      2) GPT partition TYPE GUIDs: every partition of the active slot carries its
+ *         real GUID, every partition of the inactive slot carries the generic
+ *         "inactive slot" GUID 77036CD4-03D5-42BB-8ED1-37E5A88BAA34.
+ *  - Switching slots therefore requires swapping the type GUIDs of EVERY _a/_b
+ *    pair and updating the attribute byte of EVERY slotted partition, exactly like
+ *    ABL's own fastboot set_active. Only touching boot_a/boot_b attributes (the
+ *    old bug) desynchronises attrs from type GUIDs and bricks boot for BOTH slots.
+ */
+
+/* 77036CD4-03D5-42BB-8ED1-37E5A88BAA34 in on-disk mixed-endian byte order */
+static const uint8_t SLOT_INACTIVE_GUID[16] = {
+    0xd4, 0x6c, 0x03, 0x77, 0xd5, 0x03, 0xbb, 0x42,
+    0x8e, 0xd1, 0x37, 0xe5, 0xa8, 0x8b, 0xaa, 0x34
+};
+
+#define ATTR_BYTE_SHIFT 48
+#define ATTR_ACTIVE_BIT 0x04ULL      /* bit 50 inside byte6 */
+
+static void entry_name_ascii(const struct gpt_entry *e, char *out, size_t cap) {
+    size_t n = 0;
+    for (int k = 0; k < 36 && n + 1 < cap; k++) {
+        uint16_t c = e->name[k];
+        if (c == 0) break;
+        out[n++] = (char)(c & 0xFF);
+    }
+    out[n] = 0;
+}
+
+static int open_dev_gpt(const char *path, int *created_tmp) {
+    *created_tmp = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) return fd;
+    return -1;
+}
+
+static uint8_t attr_byte6(const struct gpt_entry *e) {
+    return (uint8_t)((e->attributes >> ATTR_BYTE_SHIFT) & 0xFF);
+}
+static void set_attr_byte6(struct gpt_entry *e, uint8_t b) {
+    e->attributes = (e->attributes & ~(0xFFULL << ATTR_BYTE_SHIFT)) | ((uint64_t)b << ATTR_BYTE_SHIFT);
+}
+
+static int read_gpt_pair(int fd, const char *devlabel, uint8_t **out_pri, uint8_t **out_bak,
+                         struct gpt_header *ph, struct gpt_header *bh, size_t *out_alloc,
+                         char *errbuf, size_t errlen) {
+    uint8_t sec[GPT_SECTOR_SIZE];
+    if (pread(fd, sec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: read primary GPT failed", devlabel);
+        return -1;
+    }
+    memcpy(ph, sec, sizeof(*ph));
+    if (memcmp(ph->signature, "EFI PART", 8) != 0 || ph->header_size < 92 || ph->header_size > GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: invalid GPT header", devlabel);
+        return -1;
+    }
+    uint32_t saved = ph->header_crc32;
+    ph->header_crc32 = 0;
+    uint32_t calc = crc32_ieee(sec, ph->header_size);
+    ph->header_crc32 = saved;
+    if (calc != saved) {
+        snprintf(errbuf, errlen, "%s: primary GPT header CRC mismatch (%08x != %08x)", devlabel, calc, saved);
+        return -1;
+    }
+
+    size_t entries_bytes = (size_t)ph->num_partition_entries * (size_t)ph->sizeof_partition_entry;
+    if (entries_bytes == 0 || entries_bytes > 256 * 1024 || ph->sizeof_partition_entry != 128) {
+        snprintf(errbuf, errlen, "%s: unexpected GPT entries size=%zu", devlabel, entries_bytes);
+        return -1;
+    }
+    size_t alloc = (entries_bytes + GPT_SECTOR_SIZE - 1) & ~(size_t)(GPT_SECTOR_SIZE - 1);
+    uint8_t *pri = calloc(1, alloc);
+    uint8_t *bak = calloc(1, alloc);
+    if (!pri || !bak) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "oom");
+        return -1;
+    }
+    off_t pri_off = (off_t)(ph->partition_entry_lba * GPT_SECTOR_SIZE);
+    if (pread(fd, pri, alloc, pri_off) != (ssize_t)alloc) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: read primary GPT entries failed", devlabel);
+        return -1;
+    }
+    if (crc32_ieee(pri, entries_bytes) != ph->partition_entry_array_crc32) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: primary GPT entries CRC mismatch", devlabel);
+        return -1;
+    }
+
+    /* Backup GPT must exist and be valid; refuse to write if not */
+    uint8_t bsec[GPT_SECTOR_SIZE];
+    if (pread(fd, bsec, GPT_SECTOR_SIZE, (off_t)(ph->alternate_lba * GPT_SECTOR_SIZE)) != GPT_SECTOR_SIZE) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: read backup GPT header failed", devlabel);
+        return -1;
+    }
+    memcpy(bh, bsec, sizeof(*bh));
+    if (memcmp(bh->signature, "EFI PART", 8) != 0 || bh->header_size < 92 || bh->header_size > GPT_SECTOR_SIZE) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: invalid backup GPT header", devlabel);
+        return -1;
+    }
+    saved = bh->header_crc32;
+    bh->header_crc32 = 0;
+    calc = crc32_ieee(bsec, bh->header_size);
+    bh->header_crc32 = saved;
+    if (calc != saved) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: backup GPT header CRC mismatch", devlabel);
+        return -1;
+    }
+    if (pread(fd, bak, alloc, (off_t)(bh->partition_entry_lba * GPT_SECTOR_SIZE)) != (ssize_t)alloc) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: read backup GPT entries failed", devlabel);
+        return -1;
+    }
+    if (crc32_ieee(bak, entries_bytes) != bh->partition_entry_array_crc32) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: backup GPT entries CRC mismatch", devlabel);
+        return -1;
+    }
+    if (memcmp(pri, bak, entries_bytes) != 0) {
+        free(pri); free(bak);
+        snprintf(errbuf, errlen, "%s: primary/backup GPT entries differ - run fsck before switching slots", devlabel);
+        return -1;
+    }
+    *out_pri = pri;
+    *out_bak = bak;
+    *out_alloc = alloc;
+    return 0;
+}
+
+/* Core slot switch on one GPT device. Returns 0 on success. */
+static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int dry_run,
+                             int verbose, char *errbuf, size_t errlen) {
+    struct gpt_header ph, bh;
+    uint8_t *pri = NULL, *bak = NULL;
+    size_t alloc = 0;
+    if (read_gpt_pair(fd, devlabel, &pri, &bak, &ph, &bh, &alloc, errbuf, errlen) != 0) return -1;
+
+    struct gpt_entry *ents = (struct gpt_entry *)pri;
+    struct gpt_entry *ents_bak = (struct gpt_entry *)bak;
+    uint32_t n = ph.num_partition_entries;
+    size_t entries_bytes = (size_t)n * ph.sizeof_partition_entry;
+
+    /* Build _a/_b pairs */
+    int pair_a[64], pair_b[64], npairs = 0;
+    int boot_a_idx = -1, boot_b_idx = -1;
+    char names[64][40];
+    for (uint32_t i = 0; i < n; i++) {
+        entry_name_ascii(&ents[i], names[i], sizeof(names[i]));
+        if (strcmp(names[i], "boot_a") == 0) boot_a_idx = (int)i;
+        if (strcmp(names[i], "boot_b") == 0) boot_b_idx = (int)i;
+    }
+    if (boot_a_idx < 0 || boot_b_idx < 0) {
+        snprintf(errbuf, errlen, "%s: boot_a/boot_b not found in GPT", devlabel);
+        goto fail;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        size_t len = strlen(names[i]);
+        if (len < 3 || names[i][len - 2] != '_' || names[i][len - 1] != 'a') continue;
+        char want[44];
+        if (len - 2 + 3 >= sizeof(want)) continue;
+        memcpy(want, names[i], len - 2);
+        want[len - 2] = '_'; want[len - 1] = 'b'; want[len] = 0;
+        for (uint32_t j = 0; j < n; j++) {
+            if (strcmp(names[j], want) == 0) {
+                if (npairs < 64) { pair_a[npairs] = (int)i; pair_b[npairs] = (int)j; npairs++; }
+                break;
+            }
+        }
+    }
+    if (npairs == 0) {
+        snprintf(errbuf, errlen, "%s: no _a/_b partition pairs found", devlabel);
+        goto fail;
+    }
+
+    /* Current active slot from boot_a/boot_b active bit */
+    uint8_t ba = attr_byte6(&ents[boot_a_idx]);
+    uint8_t bb = attr_byte6(&ents[boot_b_idx]);
+    int act_a = (ba & ATTR_ACTIVE_BIT) ? 1 : 0;
+    int act_b = (bb & ATTR_ACTIVE_BIT) ? 1 : 0;
+    char cur_slot = 0;
+    if (act_a && !act_b) cur_slot = 'a';
+    else if (act_b && !act_a) cur_slot = 'b';
+    else if (!act_a && !act_b) cur_slot = 'a'; /* fresh factory GPT: bootloader defaults to slot A */
+    if (!cur_slot) {
+        snprintf(errbuf, errlen,
+                 "%s: slot metadata inconsistent (both boot_a and boot_b marked active: 0x%02x/0x%02x); refusing to write",
+                 devlabel, ba, bb);
+        goto fail;
+    }
+
+    /* Validate GUID <-> attribute consistency on every pair before touching anything */
+    int bad = 0;
+    for (int k = 0; k < npairs; k++) {
+        int ia = pair_a[k], ib = pair_b[k];
+        int cur_i = (cur_slot == 'a') ? ia : ib;
+        int oth_i = (cur_slot == 'a') ? ib : ia;
+        int oth_is_inactive = memcmp(ents[oth_i].type_guid, SLOT_INACTIVE_GUID, 16) == 0;
+        int cur_is_inactive = memcmp(ents[cur_i].type_guid, SLOT_INACTIVE_GUID, 16) == 0;
+        if (!oth_is_inactive || cur_is_inactive) {
+            bad++;
+            if (errbuf[0] == 0) {
+                snprintf(errbuf, errlen,
+                         "%s: TYPE GUID/attr mismatch on %s pair (active slot=%c but GUIDs disagree)",
+                         devlabel, names[ia], cur_slot);
+            }
+        }
+    }
+    if (bad) goto fail;
+
+    if (dry_run) {
+        printf("%s GPT OK: %s, %d A/B pairs, current active slot = %c, inactive GUID invariant OK\n",
+               devlabel, devlabel, npairs, cur_slot);
+        for (int k = 0; k < npairs; k++) {
+            int ia = pair_a[k], ib = pair_b[k];
+            char base[40];
+            size_t l = strlen(names[ia]);
+            memcpy(base, names[ia], l - 2); base[l - 2] = 0;
+            if (verbose || strcmp(base, "boot") == 0) {
+                printf("  %-18s a[%2d] attr6=0x%02x %s | b[%2d] attr6=0x%02x %s\n",
+                       base, ia, attr_byte6(&ents[ia]),
+                       memcmp(ents[ia].type_guid, SLOT_INACTIVE_GUID, 16) == 0 ? "GUID=inactive" : "GUID=real   ",
+                       ib, attr_byte6(&ents[ib]),
+                       memcmp(ents[ib].type_guid, SLOT_INACTIVE_GUID, 16) == 0 ? "GUID=inactive" : "GUID=real   ");
+            }
+        }
+        free(pri); free(bak);
+        return 0;
+    }
+
+    int switching = (target_slot != cur_slot);
+    for (int k = 0; k < npairs; k++) {
+        int ia = pair_a[k], ib = pair_b[k];
+        int tgt_i = (target_slot == 'a') ? ia : ib;
+        int oth_i = (target_slot == 'a') ? ib : ia;
+        if (switching) {
+            uint8_t tmp[16];
+            memcpy(tmp, ents[ia].type_guid, 16);
+            memcpy(ents[ia].type_guid, ents[ib].type_guid, 16);
+            memcpy(ents[ib].type_guid, tmp, 16);
+            memcpy(ents_bak[ia].type_guid, ents[ia].type_guid, 16);
+            memcpy(ents_bak[ib].type_guid, ents[ib].type_guid, 16);
+        }
+        /* Mark active bit on target slot partition, clear on other */
+        set_attr_byte6(&ents[tgt_i], attr_byte6(&ents[tgt_i]) | ATTR_ACTIVE_BIT);
+        set_attr_byte6(&ents[oth_i], attr_byte6(&ents[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
+        set_attr_byte6(&ents_bak[tgt_i], attr_byte6(&ents_bak[tgt_i]) | ATTR_ACTIVE_BIT);
+        set_attr_byte6(&ents_bak[oth_i], attr_byte6(&ents_bak[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
+    }
+    {
+        int tgt_boot = (target_slot == 'a') ? boot_a_idx : boot_b_idx;
+        int oth_boot = (target_slot == 'a') ? boot_b_idx : boot_a_idx;
+        /* new boot slot: priority=3, active, tries=7, not successful, bootable */
+        set_attr_byte6(&ents[tgt_boot], 0x3F);
+        set_attr_byte6(&ents_bak[tgt_boot], 0x3F);
+        /* old boot slot: priority=2, not active (clear bits 50 & 48, set bit 49) */
+        uint8_t ob = attr_byte6(&ents[oth_boot]);
+        ob = (uint8_t)((ob & (uint8_t)~0x05u) | 0x02u);
+        set_attr_byte6(&ents[oth_boot], ob);
+        set_attr_byte6(&ents_bak[oth_boot], ob);
+    }
+
+    /* Recompute CRCs and write backup first, then primary */
+    uint32_t new_arr_crc = crc32_ieee(pri, entries_bytes);
+    ph.partition_entry_array_crc32 = new_arr_crc;
+    bh.partition_entry_array_crc32 = new_arr_crc;
+    uint8_t psec[GPT_SECTOR_SIZE], bsec[GPT_SECTOR_SIZE];
+    memset(psec, 0, sizeof(psec));
+    memset(bsec, 0, sizeof(bsec));
+    memcpy(psec, &ph, sizeof(ph));
+    memcpy(bsec, &bh, sizeof(bh));
+    ((struct gpt_header *)psec)->header_crc32 = 0;
+    ((struct gpt_header *)psec)->header_crc32 = crc32_ieee(psec, ph.header_size);
+    ((struct gpt_header *)bsec)->header_crc32 = 0;
+    ((struct gpt_header *)bsec)->header_crc32 = crc32_ieee(bsec, bh.header_size);
+
+    off_t bak_off = (off_t)(bh.partition_entry_lba * GPT_SECTOR_SIZE);
+    off_t bak_hdr_off = (off_t)(ph.alternate_lba * GPT_SECTOR_SIZE);
+    off_t pri_off = (off_t)(ph.partition_entry_lba * GPT_SECTOR_SIZE);
+    if (pwrite(fd, bak, alloc, bak_off) != (ssize_t)alloc ||
+        pwrite(fd, bsec, GPT_SECTOR_SIZE, bak_hdr_off) != GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: write backup GPT failed", devlabel);
+        goto fail;
+    }
+    if (pwrite(fd, pri, alloc, pri_off) != (ssize_t)alloc ||
+        pwrite(fd, psec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: write primary GPT failed", devlabel);
+        goto fail;
+    }
+    fsync(fd);
+    free(pri); free(bak);
+    return 0;
+fail:
+    free(pri); free(bak);
+    return -1;
+}
+
 static int gpt_slot_op(char target_slot, int dry_run, char *errbuf, size_t errlen) {
     int created_tmp = 0;
     int fd = open_sde(dry_run ? O_RDONLY : O_RDWR, &created_tmp);
@@ -346,152 +656,12 @@ static int gpt_slot_op(char target_slot, int dry_run, char *errbuf, size_t errle
         snprintf(errbuf, errlen, "open sde failed: %s", strerror(errno));
         return -1;
     }
-
-    uint8_t pri_sec[GPT_SECTOR_SIZE];
-    if (pread(fd, pri_sec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
-        snprintf(errbuf, errlen, "read primary GPT failed");
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    struct gpt_header *hdr = (struct gpt_header *)pri_sec;
-    if (memcmp(hdr->signature, "EFI PART", 8) != 0 || hdr->header_size < 92 || hdr->header_size > GPT_SECTOR_SIZE) {
-        snprintf(errbuf, errlen, "invalid GPT header signature");
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    uint32_t orig_hdr_crc = hdr->header_crc32;
-    hdr->header_crc32 = 0;
-    uint32_t calc_hdr_crc = crc32_ieee(pri_sec, hdr->header_size);
-    hdr->header_crc32 = orig_hdr_crc;
-    if (calc_hdr_crc != orig_hdr_crc) {
-        snprintf(errbuf, errlen, "GPT header CRC mismatch (%08x != %08x)", calc_hdr_crc, orig_hdr_crc);
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    size_t entries_bytes = (size_t)hdr->num_partition_entries * (size_t)hdr->sizeof_partition_entry;
-    if (entries_bytes == 0 || entries_bytes > 256 * 1024 || hdr->sizeof_partition_entry != 128) {
-        snprintf(errbuf, errlen, "unexpected GPT entries size=%zu", entries_bytes);
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    size_t alloc_bytes = (entries_bytes + GPT_SECTOR_SIZE - 1) & ~(size_t)(GPT_SECTOR_SIZE - 1);
-    uint8_t *entries = calloc(1, alloc_bytes);
-    if (!entries) {
-        snprintf(errbuf, errlen, "oom");
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    off_t pri_entries_off = (off_t)(hdr->partition_entry_lba * GPT_SECTOR_SIZE);
-    if (pread(fd, entries, alloc_bytes, pri_entries_off) != (ssize_t)alloc_bytes) {
-        snprintf(errbuf, errlen, "read GPT entries failed");
-        free(entries);
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    uint32_t calc_arr_crc = crc32_ieee(entries, entries_bytes);
-    if (calc_arr_crc != hdr->partition_entry_array_crc32) {
-        snprintf(errbuf, errlen, "GPT array CRC mismatch (%08x != %08x)", calc_arr_crc, hdr->partition_entry_array_crc32);
-        free(entries);
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    int idx_a = -1, idx_b = -1;
-    struct gpt_entry *ents = (struct gpt_entry *)entries;
-    for (uint32_t i = 0; i < hdr->num_partition_entries; i++) {
-        if (utf16_eq_ascii(ents[i].name, "boot_a")) idx_a = (int)i;
-        if (utf16_eq_ascii(ents[i].name, "boot_b")) idx_b = (int)i;
-    }
-    if (idx_a < 0 || idx_b < 0) {
-        snprintf(errbuf, errlen, "boot_a/boot_b not found in sde GPT");
-        free(entries);
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    if (dry_run) {
-        printf("GPT OK: hdr_crc=0x%08x arr_crc=0x%08x alt_lba=%llu\n",
-               calc_hdr_crc, calc_arr_crc, (unsigned long long)hdr->alternate_lba);
-        printf("  boot_a (idx=%d): attr=0x%016llx (byte6=0x%02x)\n",
-               idx_a, (unsigned long long)ents[idx_a].attributes,
-               (unsigned)((ents[idx_a].attributes >> 48) & 0xFF));
-        printf("  boot_b (idx=%d): attr=0x%016llx (byte6=0x%02x)\n",
-               idx_b, (unsigned long long)ents[idx_b].attributes,
-               (unsigned)((ents[idx_b].attributes >> 48) & 0xFF));
-        free(entries);
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return 0;
-    }
-
-    /* Update Qualcomm ABL slot attribute byte (bits 48..55):
-     * Active slot:   0x3F (priority=3, active=1, tries=7)
-     * Inactive slot: 0x32 (priority=2, active=0, tries=6)
-     */
-    uint64_t mask = 0x00FF000000000000ULL;
-    if (target_slot == 'a') {
-        ents[idx_a].attributes = (ents[idx_a].attributes & ~mask) | (0x3FULL << 48);
-        ents[idx_b].attributes = (ents[idx_b].attributes & ~mask) | (0x32ULL << 48);
-    } else {
-        ents[idx_b].attributes = (ents[idx_b].attributes & ~mask) | (0x3FULL << 48);
-        ents[idx_a].attributes = (ents[idx_a].attributes & ~mask) | (0x32ULL << 48);
-    }
-
-    uint32_t new_arr_crc = crc32_ieee(entries, entries_bytes);
-    hdr->partition_entry_array_crc32 = new_arr_crc;
-    hdr->header_crc32 = 0;
-    hdr->header_crc32 = crc32_ieee(pri_sec, hdr->header_size);
-
-    /* Read and update Backup GPT header */
-    uint8_t bak_sec[GPT_SECTOR_SIZE];
-    off_t bak_hdr_off = (off_t)(hdr->alternate_lba * GPT_SECTOR_SIZE);
-    int have_bak = (pread(fd, bak_sec, GPT_SECTOR_SIZE, bak_hdr_off) == GPT_SECTOR_SIZE &&
-                    memcmp(bak_sec, "EFI PART", 8) == 0);
-    if (have_bak) {
-        struct gpt_header *bhdr = (struct gpt_header *)bak_sec;
-        bhdr->partition_entry_array_crc32 = new_arr_crc;
-        bhdr->header_crc32 = 0;
-        bhdr->header_crc32 = crc32_ieee(bak_sec, bhdr->header_size);
-        off_t bak_entries_off = (off_t)(bhdr->partition_entry_lba * GPT_SECTOR_SIZE);
-        if (pwrite(fd, entries, alloc_bytes, bak_entries_off) != (ssize_t)alloc_bytes ||
-            pwrite(fd, bak_sec, GPT_SECTOR_SIZE, bak_hdr_off) != GPT_SECTOR_SIZE) {
-            snprintf(errbuf, errlen, "write backup GPT failed");
-            free(entries);
-            close(fd);
-            if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-            return -1;
-        }
-    }
-
-    if (pwrite(fd, entries, alloc_bytes, pri_entries_off) != (ssize_t)alloc_bytes ||
-        pwrite(fd, pri_sec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
-        snprintf(errbuf, errlen, "write primary GPT failed");
-        free(entries);
-        close(fd);
-        if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-        return -1;
-    }
-
-    fsync(fd);
-    sync();
-    free(entries);
+    errbuf[0] = 0;
+    int rc = gpt_switch_on_dev(fd, "LUN4(sde)", target_slot, dry_run, 1, errbuf, errlen);
     close(fd);
     if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
-    return 0;
+    if (rc == 0 && !dry_run) sync();
+    return rc;
 }
 
 /* ---- DRM Double-Buffered Display ---- */
