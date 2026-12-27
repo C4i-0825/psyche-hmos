@@ -14,6 +14,7 @@
  */
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -319,12 +320,15 @@ static int utf16_eq_ascii(const uint16_t *u16, const char *ascii) {
     return 0;
 }
 
-static int open_sde(int flags, int *created_tmp) {
+static int open_sde(int flags, int *created_tmp, char *out_path, size_t out_len) {
     *created_tmp = 0;
     const char *cands[] = { "/dev/sde", "/dev/block/sde", NULL };
     for (int i = 0; cands[i]; i++) {
         int fd = open(cands[i], flags);
-        if (fd >= 0) return fd;
+        if (fd >= 0) {
+            if (out_path) snprintf(out_path, out_len, "%s", cands[i]);
+            return fd;
+        }
     }
     const char *tmp = "/tmp/.psyche_sde_gpt";
     unlink(tmp);
@@ -332,6 +336,7 @@ static int open_sde(int flags, int *created_tmp) {
         int fd = open(tmp, flags);
         if (fd >= 0) {
             *created_tmp = 1;
+            if (out_path) snprintf(out_path, out_len, "%s", tmp);
             return fd;
         }
         unlink(tmp);
@@ -406,7 +411,8 @@ static int read_gpt_pair(int fd, const char *devlabel, uint8_t **out_pri, uint8_
         return -1;
     }
     uint32_t saved = ph->header_crc32;
-    ph->header_crc32 = 0;
+    /* CRC is computed over the on-disk header bytes with the CRC field itself zeroed */
+    memcpy(sec + 16, "\0\0\0\0", 4);
     uint32_t calc = crc32_ieee(sec, ph->header_size);
     ph->header_crc32 = saved;
     if (calc != saved) {
@@ -453,7 +459,7 @@ static int read_gpt_pair(int fd, const char *devlabel, uint8_t **out_pri, uint8_
         return -1;
     }
     saved = bh->header_crc32;
-    bh->header_crc32 = 0;
+    memcpy(bsec + 16, "\0\0\0\0", 4);
     calc = crc32_ieee(bsec, bh->header_size);
     bh->header_crc32 = saved;
     if (calc != saved) {
@@ -482,9 +488,88 @@ static int read_gpt_pair(int fd, const char *devlabel, uint8_t **out_pri, uint8_
     return 0;
 }
 
-/* Core slot switch on one GPT device. Returns 0 on success. */
-static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int dry_run,
-                             int verbose, char *errbuf, size_t errlen) {
+
+/* Read back both GPT copies bypassing the kernel page cache (O_DIRECT), mimicking
+ * what ABL itself will see in flash after a reboot. */
+static int gpt_direct_verify(const char *path, const char *label, char *errbuf, size_t errlen) {
+    int fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT verify open failed (%s)", label, strerror(errno));
+        return -1;
+    }
+    void *buf = NULL;
+    if (posix_memalign(&buf, 4096, 65536) != 0 || !buf) {
+        close(fd);
+        snprintf(errbuf, errlen, "%s: oom", label);
+        return -1;
+    }
+    uint8_t *hdr = (uint8_t *)buf;
+    uint8_t *ents = (uint8_t *)buf + 4096;
+    int rc = -1;
+    struct gpt_header ph, bh;
+    if (pread(fd, hdr, 4096, 4096) != 4096) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT read primary header failed", label);
+        goto out;
+    }
+    memcpy(&ph, hdr, sizeof(ph));
+    if (memcmp(ph.signature, "EFI PART", 8) != 0) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT bad primary signature", label);
+        goto out;
+    }
+    uint32_t saved = ph.header_crc32;
+    memcpy(hdr + 16, "\0\0\0\0", 4);
+    if (crc32_ieee(hdr, ph.header_size) != saved) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT primary header CRC mismatch (flash content not persisted?)", label);
+        goto out;
+    }
+    size_t eb = (size_t)ph.num_partition_entries * ph.sizeof_partition_entry;
+    if (eb == 0 || eb > 60000) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT unexpected entries bytes %zu", label, eb);
+        goto out;
+    }
+    size_t rd = (eb + 4095) & ~(size_t)4095;
+    if (pread(fd, ents, rd, (off_t)(ph.partition_entry_lba * 4096)) != (ssize_t)rd) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT read primary entries failed", label);
+        goto out;
+    }
+    if (crc32_ieee(ents, eb) != ph.partition_entry_array_crc32) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT primary entries CRC mismatch (flash content not persisted?)", label);
+        goto out;
+    }
+    if (pread(fd, hdr, 4096, (off_t)(ph.alternate_lba * 4096)) != 4096) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT read backup header failed", label);
+        goto out;
+    }
+    memcpy(&bh, hdr, sizeof(bh));
+    if (memcmp(bh.signature, "EFI PART", 8) != 0) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT bad backup signature", label);
+        goto out;
+    }
+    saved = bh.header_crc32;
+    memcpy(hdr + 16, "\0\0\0\0", 4);
+    if (crc32_ieee(hdr, bh.header_size) != saved) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT backup header CRC mismatch", label);
+        goto out;
+    }
+    if (pread(fd, ents, rd, (off_t)(bh.partition_entry_lba * 4096)) != (ssize_t)rd) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT read backup entries failed", label);
+        goto out;
+    }
+    if (crc32_ieee(ents, eb) != bh.partition_entry_array_crc32) {
+        snprintf(errbuf, errlen, "%s: O_DIRECT backup entries CRC mismatch", label);
+        goto out;
+    }
+    rc = 0;
+out:
+    free(buf);
+    close(fd);
+    return rc;
+}
+
+/* Core slot switch on one boot GPT device (LUN4). Returns 0 on success.
+ * out_cur (optional) receives the active slot detected BEFORE any modification. */
+static int gpt_switch_on_dev(int fd, const char *devlabel, const char *devpath, char target_slot,
+                             int dry_run, int verbose, char *errbuf, size_t errlen, char *out_cur) {
     struct gpt_header ph, bh;
     uint8_t *pri = NULL, *bak = NULL;
     size_t alloc = 0;
@@ -495,10 +580,14 @@ static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int
     uint32_t n = ph.num_partition_entries;
     size_t entries_bytes = (size_t)n * ph.sizeof_partition_entry;
 
+    if (n > 128) {
+        snprintf(errbuf, errlen, "%s: GPT has %u entries (max supported 128)", devlabel, n);
+        goto fail;
+    }
     /* Build _a/_b pairs */
-    int pair_a[64], pair_b[64], npairs = 0;
+    int pair_a[128], pair_b[128], npairs = 0;
     int boot_a_idx = -1, boot_b_idx = -1;
-    char names[64][40];
+    char names[128][40];
     for (uint32_t i = 0; i < n; i++) {
         entry_name_ascii(&ents[i], names[i], sizeof(names[i]));
         if (strcmp(names[i], "boot_a") == 0) boot_a_idx = (int)i;
@@ -517,7 +606,7 @@ static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int
         want[len - 2] = '_'; want[len - 1] = 'b'; want[len] = 0;
         for (uint32_t j = 0; j < n; j++) {
             if (strcmp(names[j], want) == 0) {
-                if (npairs < 64) { pair_a[npairs] = (int)i; pair_b[npairs] = (int)j; npairs++; }
+                if (npairs < 128) { pair_a[npairs] = (int)i; pair_b[npairs] = (int)j; npairs++; }
                 break;
             }
         }
@@ -542,6 +631,7 @@ static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int
                  devlabel, ba, bb);
         goto fail;
     }
+    if (out_cur) *out_cur = cur_slot;
 
     /* Validate GUID <-> attribute consistency on every pair before touching anything */
     int bad = 0;
@@ -583,6 +673,10 @@ static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int
     }
 
     int switching = (target_slot != cur_slot);
+    if (!switching) { /* already on target slot: nothing to write */
+        free(pri); free(bak);
+        return 0;
+    }
     for (int k = 0; k < npairs; k++) {
         int ia = pair_a[k], ib = pair_b[k];
         int tgt_i = (target_slot == 'a') ? ia : ib;
@@ -595,11 +689,20 @@ static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int
             memcpy(ents_bak[ia].type_guid, ents[ia].type_guid, 16);
             memcpy(ents_bak[ib].type_guid, ents[ib].type_guid, 16);
         }
-        /* Mark active bit on target slot partition, clear on other */
+        /* Mark active bit on target slot partition, clear on other.
+         * ABL quirk (verified byte-for-byte against ABL's own fastboot set_active):
+         * canonical A-state has vendor_boot_a=0x04, vendor_boot_b=0x00;
+         * canonical B-state has vendor_boot_a=0x04, vendor_boot_b=0x04.
+         * i.e. ABL never clears vendor_boot_a's active bit (only vendor_boot_b is
+         * cleared when switching back to A).  Any other combination makes ABL
+         * refuse to boot with "Failed to load/authenticate boot image: Device Error". */
+        int is_vb = (strncmp(names[ia], "vendor_boot_", 12) == 0);
         set_attr_byte6(&ents[tgt_i], attr_byte6(&ents[tgt_i]) | ATTR_ACTIVE_BIT);
-        set_attr_byte6(&ents[oth_i], attr_byte6(&ents[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
         set_attr_byte6(&ents_bak[tgt_i], attr_byte6(&ents_bak[tgt_i]) | ATTR_ACTIVE_BIT);
-        set_attr_byte6(&ents_bak[oth_i], attr_byte6(&ents_bak[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
+        if (!(is_vb && target_slot == 'b')) {
+            set_attr_byte6(&ents[oth_i], attr_byte6(&ents[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
+            set_attr_byte6(&ents_bak[oth_i], attr_byte6(&ents_bak[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
+        }
     }
     {
         int tgt_boot = (target_slot == 'a') ? boot_a_idx : boot_b_idx;
@@ -642,6 +745,35 @@ static int gpt_switch_on_dev(int fd, const char *devlabel, char target_slot, int
         goto fail;
     }
     fsync(fd);
+    /* Post-write verification: re-read both GPT copies and validate CRCs */
+    {
+        uint8_t vsec[GPT_SECTOR_SIZE];
+        struct gpt_header vh;
+        if (pread(fd, vsec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
+            snprintf(errbuf, errlen, "%s: post-write verify read failed", devlabel);
+            goto fail;
+        }
+        memcpy(&vh, vsec, sizeof(vh));
+        uint32_t vcrc = vh.header_crc32;
+        memcpy(vsec + 16, "\0\0\0\0", 4);
+        if (memcmp(vh.signature, "EFI PART", 8) != 0 || crc32_ieee(vsec, vh.header_size) != vcrc) {
+            snprintf(errbuf, errlen, "%s: post-write verify FAILED (primary header CRC)", devlabel);
+            goto fail;
+        }
+        uint8_t *vbuf = malloc(alloc);
+        if (!vbuf || pread(fd, vbuf, alloc, (off_t)(vh.partition_entry_lba * GPT_SECTOR_SIZE)) != (ssize_t)alloc) {
+            free(vbuf);
+            snprintf(errbuf, errlen, "%s: post-write verify read entries failed", devlabel);
+            goto fail;
+        }
+        int vok = (crc32_ieee(vbuf, entries_bytes) == vh.partition_entry_array_crc32);
+        free(vbuf);
+        if (!vok) {
+            snprintf(errbuf, errlen, "%s: post-write verify FAILED (primary entries CRC)", devlabel);
+            goto fail;
+        }
+    }
+    if (devpath && gpt_direct_verify(devpath, devlabel, errbuf, errlen) != 0) goto fail;
     free(pri); free(bak);
     return 0;
 fail:
@@ -649,17 +781,614 @@ fail:
     return -1;
 }
 
-static int gpt_slot_op(char target_slot, int dry_run, char *errbuf, size_t errlen) {
-    int created_tmp = 0;
-    int fd = open_sde(dry_run ? O_RDONLY : O_RDWR, &created_tmp);
-    if (fd < 0) {
-        snprintf(errbuf, errlen, "open sde failed: %s", strerror(errno));
+/* LUN0 also carries slot metadata for its vbmeta_system A/B pair (verified against
+ * ABL's own fastboot set_active: type GUIDs are swapped, active bit 0x04 set on the
+ * target side and cleared on the other side, exactly like non-boot LUN4 pairs).
+ * A slot switch is only valid when LUN4 and LUN0 agree - ABL refuses to boot (and
+ * its own set_active gets confused) when the two LUNs disagree. */
+static int open_sda(int flags, int *created_tmp, char *out_path, size_t out_len) {
+    *created_tmp = 0;
+    const char *cands[] = { "/dev/sda", "/dev/block/sda", NULL };
+    for (int i = 0; cands[i]; i++) {
+        int fd = open(cands[i], flags);
+        if (fd >= 0) {
+            if (out_path) snprintf(out_path, out_len, "%s", cands[i]);
+            return fd;
+        }
+    }
+    const char *tmp = "/tmp/.psyche_sda_gpt";
+    unlink(tmp);
+    if (mknod(tmp, S_IFBLK | 0600, makedev(8, 0)) == 0) {
+        int fd = open(tmp, flags);
+        if (fd >= 0) {
+            *created_tmp = 1;
+            if (out_path) snprintf(out_path, out_len, "%s", tmp);
+            return fd;
+        }
+        unlink(tmp);
+    }
+    return -1;
+}
+
+static int gpt_lun0_switch(int fd, const char *devlabel, const char *devpath, char expect_cur,
+                           char target_slot, int write_mode, int verbose, char *errbuf, size_t errlen) {
+    struct gpt_header ph, bh;
+    uint8_t *pri = NULL, *bak = NULL;
+    size_t alloc = 0;
+    if (read_gpt_pair(fd, devlabel, &pri, &bak, &ph, &bh, &alloc, errbuf, errlen) != 0) return -1;
+
+    struct gpt_entry *ents = (struct gpt_entry *)pri;
+    struct gpt_entry *ents_bak = (struct gpt_entry *)bak;
+    uint32_t n = ph.num_partition_entries;
+    size_t entries_bytes = (size_t)n * ph.sizeof_partition_entry;
+
+    if (n > 128) {
+        snprintf(errbuf, errlen, "%s: GPT has %u entries (max supported 128)", devlabel, n);
+        goto fail;
+    }
+    int pair_a[128], pair_b[128], npairs = 0;
+    char names[128][40];
+    for (uint32_t i = 0; i < n; i++) entry_name_ascii(&ents[i], names[i], sizeof(names[i]));
+    for (uint32_t i = 0; i < n; i++) {
+        size_t len = strlen(names[i]);
+        if (len < 3 || names[i][len - 2] != '_' || names[i][len - 1] != 'a') continue;
+        char want[44];
+        if (len - 2 + 3 >= sizeof(want)) continue;
+        memcpy(want, names[i], len - 2);
+        want[len - 2] = '_'; want[len - 1] = 'b'; want[len] = 0;
+        for (uint32_t j = 0; j < n; j++) {
+            if (strcmp(names[j], want) == 0) {
+                if (npairs < 128) { pair_a[npairs] = (int)i; pair_b[npairs] = (int)j; npairs++; }
+                break;
+            }
+        }
+    }
+    if (npairs == 0) {
+        snprintf(errbuf, errlen, "%s: no _a/_b partition pairs found", devlabel);
+        goto fail;
+    }
+
+    /* Active slot on this LUN from the active bits; every pair must agree.
+     * Factory all-zero state follows the boot LUN's slot. */
+    int any_act = 0, all_a = 1, all_b = 1;
+    for (int k = 0; k < npairs; k++) {
+        int aa = (attr_byte6(&ents[pair_a[k]]) & ATTR_ACTIVE_BIT) ? 1 : 0;
+        int ab = (attr_byte6(&ents[pair_b[k]]) & ATTR_ACTIVE_BIT) ? 1 : 0;
+        if (aa || ab) any_act = 1;
+        if (!(aa && !ab)) all_a = 0;
+        if (!(ab && !aa)) all_b = 0;
+    }
+    char cur = 0;
+    if (!any_act) cur = expect_cur;
+    else if (all_a) cur = 'a';
+    else if (all_b) cur = 'b';
+    else {
+        snprintf(errbuf, errlen, "%s: slot metadata inconsistent (%s active bits disagree)", devlabel, names[pair_a[0]]);
+        goto fail;
+    }
+    if (cur != expect_cur) {
+        snprintf(errbuf, errlen,
+                 "%s: slot metadata inconsistent: active slot here = %c but boot LUN (LUN4) says %c; refusing to write",
+                 devlabel, cur, expect_cur);
+        goto fail;
+    }
+    if (!write_mode) {
+        if (verbose)
+            printf("%s GPT OK: %d A/B pair(s), current active slot = %c (consistent with LUN4)\n",
+                   devlabel, npairs, cur);
+        free(pri); free(bak);
+        return 0;
+    }
+
+    int switching = (target_slot != cur);
+    if (!switching) { /* already on target slot: nothing to write */
+        free(pri); free(bak);
+        return 0;
+    }
+    for (int k = 0; k < npairs; k++) {
+        int ia = pair_a[k], ib = pair_b[k];
+        int tgt_i = (target_slot == 'a') ? ia : ib;
+        int oth_i = (target_slot == 'a') ? ib : ia;
+        if (switching) {
+            uint8_t tmp[16];
+            memcpy(tmp, ents[ia].type_guid, 16);
+            memcpy(ents[ia].type_guid, ents[ib].type_guid, 16);
+            memcpy(ents[ib].type_guid, tmp, 16);
+            memcpy(ents_bak[ia].type_guid, ents[ia].type_guid, 16);
+            memcpy(ents_bak[ib].type_guid, ents[ib].type_guid, 16);
+        }
+        set_attr_byte6(&ents[tgt_i], attr_byte6(&ents[tgt_i]) | ATTR_ACTIVE_BIT);
+        set_attr_byte6(&ents[oth_i], attr_byte6(&ents[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
+        set_attr_byte6(&ents_bak[tgt_i], attr_byte6(&ents_bak[tgt_i]) | ATTR_ACTIVE_BIT);
+        set_attr_byte6(&ents_bak[oth_i], attr_byte6(&ents_bak[oth_i]) & (uint8_t)~ATTR_ACTIVE_BIT);
+    }
+
+    uint32_t new_arr_crc = crc32_ieee(pri, entries_bytes);
+    ph.partition_entry_array_crc32 = new_arr_crc;
+    bh.partition_entry_array_crc32 = new_arr_crc;
+    uint8_t psec[GPT_SECTOR_SIZE], bsec[GPT_SECTOR_SIZE];
+    memset(psec, 0, sizeof(psec));
+    memset(bsec, 0, sizeof(bsec));
+    memcpy(psec, &ph, sizeof(ph));
+    memcpy(bsec, &bh, sizeof(bh));
+    ((struct gpt_header *)psec)->header_crc32 = 0;
+    ((struct gpt_header *)psec)->header_crc32 = crc32_ieee(psec, ph.header_size);
+    ((struct gpt_header *)bsec)->header_crc32 = 0;
+    ((struct gpt_header *)bsec)->header_crc32 = crc32_ieee(bsec, bh.header_size);
+
+    off_t bak_off = (off_t)(bh.partition_entry_lba * GPT_SECTOR_SIZE);
+    off_t bak_hdr_off = (off_t)(ph.alternate_lba * GPT_SECTOR_SIZE);
+    off_t pri_off = (off_t)(ph.partition_entry_lba * GPT_SECTOR_SIZE);
+    if (pwrite(fd, bak, alloc, bak_off) != (ssize_t)alloc ||
+        pwrite(fd, bsec, GPT_SECTOR_SIZE, bak_hdr_off) != GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: write backup GPT failed", devlabel);
+        goto fail;
+    }
+    if (pwrite(fd, pri, alloc, pri_off) != (ssize_t)alloc ||
+        pwrite(fd, psec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: write primary GPT failed", devlabel);
+        goto fail;
+    }
+    fsync(fd);
+    {
+        uint8_t vsec[GPT_SECTOR_SIZE];
+        struct gpt_header vh;
+        if (pread(fd, vsec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
+            snprintf(errbuf, errlen, "%s: post-write verify read failed", devlabel);
+            goto fail;
+        }
+        memcpy(&vh, vsec, sizeof(vh));
+        uint32_t vcrc = vh.header_crc32;
+        memcpy(vsec + 16, "\0\0\0\0", 4);
+        if (memcmp(vh.signature, "EFI PART", 8) != 0 || crc32_ieee(vsec, vh.header_size) != vcrc) {
+            snprintf(errbuf, errlen, "%s: post-write verify FAILED (primary header CRC)", devlabel);
+            goto fail;
+        }
+        uint8_t *vbuf = malloc(alloc);
+        if (!vbuf || pread(fd, vbuf, alloc, (off_t)(vh.partition_entry_lba * GPT_SECTOR_SIZE)) != (ssize_t)alloc) {
+            free(vbuf);
+            snprintf(errbuf, errlen, "%s: post-write verify read entries failed", devlabel);
+            goto fail;
+        }
+        int vok = (crc32_ieee(vbuf, entries_bytes) == vh.partition_entry_array_crc32);
+        free(vbuf);
+        if (!vok) {
+            snprintf(errbuf, errlen, "%s: post-write verify FAILED (primary entries CRC)", devlabel);
+            goto fail;
+        }
+    }
+    if (devpath && gpt_direct_verify(devpath, devlabel, errbuf, errlen) != 0) goto fail;
+    free(pri); free(bak);
+    return 0;
+fail:
+    free(pri); free(bak);
+    return -1;
+}
+
+/* ---- UFS boot LUN selector: LUN1 (/dev/sdb, xbl_a) and LUN2 (/dev/sdc, xbl_b) ----
+ *
+ * XBL chooses which UFS LUN to load the bootloader chain from by looking at the
+ * active bit (0x04 in GPT attribute byte6, bit 50) of the xbl_* entries on LUN1
+ * and LUN2. Verified on this device (UEFI logfs + raw GPT dumps of both states):
+ *   slot A active: LUN1 xbl_a/xbl_config_a byte6 = 0xc4, LUN2 xbl_b/xbl_config_b = 0xc0
+ *   slot B active: LUN1 = 0xc0, LUN2 = 0xc4
+ * ABL's own fastboot set_active flips these bits together with LUN4/LUN0 (log line
+ * "Switching the boot lun from 2 to 1"). If they are left behind, ABL logs
+ *   "Boot lun: N and BootableSlot: _x do not match" / FindBootableSlot() Device Error
+ * and falls back to fastboot instead of booting the selected slot.
+ * Byte-diff between the two states: only attr byte6 bit 2 of the two entries and
+ * the header/entries CRCs of primary + backup GPT change. */
+static int open_lun_sd(int which, int flags, int *created_tmp, char *out_path, size_t out_len) {
+    *created_tmp = 0;
+    const char *cands[2][3] = {
+        { "/dev/sdb", "/dev/block/sdb", NULL },
+        { "/dev/sdc", "/dev/block/sdc", NULL },
+    };
+    const char *tmp = (which == 1) ? "/tmp/.psyche_sdb_gpt" : "/tmp/.psyche_sdc_gpt";
+    int minor = (which == 1) ? 16 : 32;
+    int k = (which == 1) ? 0 : 1;
+    for (int i = 0; cands[k][i]; i++) {
+        int fd = open(cands[k][i], flags);
+        if (fd >= 0) {
+            if (out_path) snprintf(out_path, out_len, "%s", cands[k][i]);
+            return fd;
+        }
+    }
+    unlink(tmp);
+    if (mknod(tmp, S_IFBLK | 0600, makedev(8, minor)) == 0) {
+        int fd = open(tmp, flags);
+        if (fd >= 0) {
+            *created_tmp = 1;
+            if (out_path) snprintf(out_path, out_len, "%s", tmp);
+            return fd;
+        }
+        unlink(tmp);
+    }
+    return -1;
+}
+
+static int gpt_bootlun_switch(int fd, const char *devlabel, const char *devpath, char own_slot,
+                              char expect_cur, char target_slot, int write_mode, int verbose,
+                              char *errbuf, size_t errlen) {
+    struct gpt_header ph, bh;
+    uint8_t *pri = NULL, *bak = NULL;
+    size_t alloc = 0;
+    if (read_gpt_pair(fd, devlabel, &pri, &bak, &ph, &bh, &alloc, errbuf, errlen) != 0) return -1;
+
+    struct gpt_entry *ents = (struct gpt_entry *)pri;
+    struct gpt_entry *ents_bak = (struct gpt_entry *)bak;
+    uint32_t n = ph.num_partition_entries;
+    size_t entries_bytes = (size_t)n * ph.sizeof_partition_entry;
+    if (n > 128) {
+        snprintf(errbuf, errlen, "%s: GPT has %u entries (max supported 128)", devlabel, n);
+        goto fail;
+    }
+
+    char want1[24], want2[24];
+    snprintf(want1, sizeof(want1), "xbl_%c", own_slot);
+    snprintf(want2, sizeof(want2), "xbl_config_%c", own_slot);
+    int idx[8], cnt = 0;
+    char names[128][40];
+    for (uint32_t i = 0; i < n; i++) entry_name_ascii(&ents[i], names[i], sizeof(names[i]));
+    for (uint32_t i = 0; i < n && cnt < 8; i++) {
+        if (strcmp(names[i], want1) == 0 || strcmp(names[i], want2) == 0) idx[cnt++] = (int)i;
+    }
+    if (cnt == 0) {
+        snprintf(errbuf, errlen, "%s: xbl entries for slot %c not found", devlabel, own_slot);
+        goto fail;
+    }
+
+    int act = (attr_byte6(&ents[idx[0]]) & ATTR_ACTIVE_BIT) ? 1 : 0;
+    for (int k = 1; k < cnt; k++) {
+        int a2 = (attr_byte6(&ents[idx[k]]) & ATTR_ACTIVE_BIT) ? 1 : 0;
+        if (a2 != act) {
+            snprintf(errbuf, errlen, "%s: xbl entry attrs disagree on active bit; refusing", devlabel);
+            goto fail;
+        }
+    }
+    int expect_active = (expect_cur == own_slot) ? 1 : 0;
+
+    if (!write_mode) {
+        if (act != expect_active) {
+            snprintf(errbuf, errlen,
+                     "%s: boot LUN marker says slot %c but LUN4 slot metadata says slot %c; refusing to write",
+                     devlabel, act ? own_slot : ((own_slot == 'a') ? 'b' : 'a'), expect_cur);
+            goto fail;
+        }
+        if (verbose) {
+            int sel_lun = act ? ((own_slot == 'a') ? 1 : 2) : ((own_slot == 'a') ? 2 : 1);
+            printf("%s boot LUN marker OK: xbl_%c active=%d (XBL boots LUN%d = slot %c)\n",
+                   devlabel, own_slot, act, sel_lun, (sel_lun == 1) ? 'a' : 'b');
+        }
+        free(pri); free(bak);
+        return 0;
+    }
+
+    int want_active = (target_slot == own_slot) ? 1 : 0;
+    if (act == want_active) { /* already matching target: nothing to write */
+        free(pri); free(bak);
+        return 0;
+    }
+    for (int k = 0; k < cnt; k++) {
+        uint8_t b = attr_byte6(&ents[idx[k]]);
+        uint8_t nb = want_active ? (uint8_t)(b | ATTR_ACTIVE_BIT) : (uint8_t)(b & (uint8_t)~ATTR_ACTIVE_BIT);
+        set_attr_byte6(&ents[idx[k]], nb);
+        set_attr_byte6(&ents_bak[idx[k]], nb);
+    }
+
+    uint32_t new_arr_crc = crc32_ieee(pri, entries_bytes);
+    ph.partition_entry_array_crc32 = new_arr_crc;
+    bh.partition_entry_array_crc32 = new_arr_crc;
+    uint8_t psec[GPT_SECTOR_SIZE], bsec[GPT_SECTOR_SIZE];
+    memset(psec, 0, sizeof(psec));
+    memset(bsec, 0, sizeof(bsec));
+    memcpy(psec, &ph, sizeof(ph));
+    memcpy(bsec, &bh, sizeof(bh));
+    ((struct gpt_header *)psec)->header_crc32 = 0;
+    ((struct gpt_header *)psec)->header_crc32 = crc32_ieee(psec, ph.header_size);
+    ((struct gpt_header *)bsec)->header_crc32 = 0;
+    ((struct gpt_header *)bsec)->header_crc32 = crc32_ieee(bsec, bh.header_size);
+
+    off_t bak_off = (off_t)(bh.partition_entry_lba * GPT_SECTOR_SIZE);
+    off_t bak_hdr_off = (off_t)(ph.alternate_lba * GPT_SECTOR_SIZE);
+    off_t pri_off = (off_t)(ph.partition_entry_lba * GPT_SECTOR_SIZE);
+    if (pwrite(fd, bak, alloc, bak_off) != (ssize_t)alloc ||
+        pwrite(fd, bsec, GPT_SECTOR_SIZE, bak_hdr_off) != GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: write backup GPT failed", devlabel);
+        goto fail;
+    }
+    if (pwrite(fd, pri, alloc, pri_off) != (ssize_t)alloc ||
+        pwrite(fd, psec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
+        snprintf(errbuf, errlen, "%s: write primary GPT failed", devlabel);
+        goto fail;
+    }
+    fsync(fd);
+    {
+        uint8_t vsec[GPT_SECTOR_SIZE];
+        struct gpt_header vh;
+        if (pread(fd, vsec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) != GPT_SECTOR_SIZE) {
+            snprintf(errbuf, errlen, "%s: post-write verify read failed", devlabel);
+            goto fail;
+        }
+        memcpy(&vh, vsec, sizeof(vh));
+        uint32_t vcrc = vh.header_crc32;
+        memcpy(vsec + 16, "\0\0\0\0", 4);
+        if (memcmp(vh.signature, "EFI PART", 8) != 0 || crc32_ieee(vsec, vh.header_size) != vcrc) {
+            snprintf(errbuf, errlen, "%s: post-write verify FAILED (primary header CRC)", devlabel);
+            goto fail;
+        }
+        uint8_t *vbuf = malloc(alloc);
+        if (!vbuf || pread(fd, vbuf, alloc, (off_t)(vh.partition_entry_lba * GPT_SECTOR_SIZE)) != (ssize_t)alloc) {
+            free(vbuf);
+            snprintf(errbuf, errlen, "%s: post-write verify read entries failed", devlabel);
+            goto fail;
+        }
+        int vok = (crc32_ieee(vbuf, entries_bytes) == vh.partition_entry_array_crc32);
+        free(vbuf);
+        if (!vok) {
+            snprintf(errbuf, errlen, "%s: post-write verify FAILED (primary entries CRC)", devlabel);
+            goto fail;
+        }
+    }
+    if (devpath && gpt_direct_verify(devpath, devlabel, errbuf, errlen) != 0) goto fail;
+    free(pri); free(bak);
+    return 0;
+fail:
+    free(pri); free(bak);
+    return -1;
+}
+
+struct gpt_snap {
+    struct gpt_header ph, bh;
+    uint8_t *pri, *bak;
+    size_t alloc;
+};
+
+static int gpt_snap_take(int fd, const char *label, struct gpt_snap *s, char *errbuf, size_t errlen) {
+    memset(s, 0, sizeof(*s));
+    return read_gpt_pair(fd, label, &s->pri, &s->bak, &s->ph, &s->bh, &s->alloc, errbuf, errlen);
+}
+
+static void gpt_snap_free(struct gpt_snap *s) {
+    free(s->pri); free(s->bak);
+    s->pri = s->bak = NULL;
+}
+
+static int gpt_snap_restore(int fd, const struct gpt_snap *s) {
+    if (!s->pri) return 0;
+    uint8_t psec[GPT_SECTOR_SIZE], bsec[GPT_SECTOR_SIZE];
+    memset(psec, 0, sizeof(psec));
+    memset(bsec, 0, sizeof(bsec));
+    memcpy(psec, &s->ph, sizeof(s->ph));
+    memcpy(bsec, &s->bh, sizeof(s->bh));
+    int ok = 1;
+    ok = ok && pwrite(fd, s->bak, s->alloc, (off_t)(s->bh.partition_entry_lba * GPT_SECTOR_SIZE)) == (ssize_t)s->alloc;
+    ok = ok && pwrite(fd, bsec, GPT_SECTOR_SIZE, (off_t)(s->ph.alternate_lba * GPT_SECTOR_SIZE)) == GPT_SECTOR_SIZE;
+    ok = ok && pwrite(fd, s->pri, s->alloc, (off_t)(s->ph.partition_entry_lba * GPT_SECTOR_SIZE)) == (ssize_t)s->alloc;
+    ok = ok && pwrite(fd, psec, GPT_SECTOR_SIZE, GPT_SECTOR_SIZE) == GPT_SECTOR_SIZE;
+    fsync(fd);
+    return ok ? 0 : -1;
+}
+
+/* ---- UFS boot LUN selector: UFS device attribute bBootLunEn (idn 0x00) ----
+ *
+ * XBL loads the bootloader chain from the UFS "boot logical unit" selected by
+ * the UFS device attribute bBootLunEn:
+ *   1 = Boot LU A -> LUN1 (/dev/sdb, xbl_a / xbl_config_a)
+ *   2 = Boot LU B -> LUN2 (/dev/sdc, xbl_b / xbl_config_b)
+ * ABL's fastboot set_active flips this attribute together with the LUN4/LUN0/
+ * LUN1/LUN2 GPT metadata (UEFI log: "Switching the boot lun from 2 to 1" and
+ * "Boot lun mismatch switch"). If it is left stale, XBL loads the other LUN's
+ * XBL and ABL logs "Boot lun: N and BootableSlot: _x do not match" in
+ * FindBootableSlot() and drops to fastboot.
+ *
+ * On this kernel the attribute is writable through the Qualcomm UFS query
+ * ioctl UFS_IOCTL_QUERY (0x5388) on the SCSI generic node of LUN1 (/dev/sdb):
+ *   struct ufs_ioctl_query_data { u32 opcode; u8 idn; u8 index; u16 buf_size; u8 buffer[]; }
+ *   0x03 READ_ATTR, 0x04 WRITE_ATTR, idn 0x00 = bBootLunEn, value = host u32.
+ * Verified live: READ returns 1 / 2, WRITE 1<->2 is reflected in sysfs
+ * /sys/devices/platform/soc/1d84000.ufshc/attributes/boot_lun_enabled. */
+#define UFS_IOCTL_QUERY         0x5388
+#define UFS_QUERY_OP_READ_ATTR  0x03
+#define UFS_QUERY_OP_WRITE_ATTR 0x04
+#define UFS_ATTR_IDN_BOOT_LU_EN 0x00
+
+static int ufs_open_sg(char *errbuf, size_t errlen) {
+    DIR *d = opendir("/sys/block/sdb/device/scsi_generic");
+    char name[32] = {0};
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (strncmp(e->d_name, "sg", 2) == 0) {
+                snprintf(name, sizeof(name), "%s", e->d_name);
+                break;
+            }
+        }
+        closedir(d);
+    }
+    if (!name[0]) {
+        snprintf(errbuf, errlen, "UFS: no scsi_generic node under /sys/block/sdb/device");
         return -1;
     }
-    errbuf[0] = 0;
-    int rc = gpt_switch_on_dev(fd, "LUN4(sde)", target_slot, dry_run, 1, errbuf, errlen);
+    int minor = atoi(name + 2);
+    const char *tmp = "/tmp/.psyche_sg";
+    unlink(tmp);
+    if (mknod(tmp, S_IFCHR | 0600, makedev(21, minor)) != 0) {
+        snprintf(errbuf, errlen, "UFS: mknod %s failed (%s)", name, strerror(errno));
+        return -1;
+    }
+    int fd = open(tmp, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(errbuf, errlen, "UFS: open %s failed (%s)", name, strerror(errno));
+        unlink(tmp);
+    }
+    return fd;
+}
+
+static int ufs_query_attr(int fd, uint32_t opcode, uint8_t idn, uint32_t *val, char *errbuf, size_t errlen) {
+    uint8_t b[12];
+    memset(b, 0, sizeof(b));
+    memcpy(b, &opcode, 4);
+    b[4] = idn;
+    uint16_t bs = 4;
+    memcpy(b + 6, &bs, 2);
+    if (opcode == UFS_QUERY_OP_WRITE_ATTR && val) memcpy(b + 8, val, 4);
+    errno = 0;
+    if (ioctl(fd, UFS_IOCTL_QUERY, b) != 0) {
+        snprintf(errbuf, errlen, "UFS: query ioctl opcode=0x%x idn=0x%x failed (%s)",
+                 opcode, idn, strerror(errno));
+        return -1;
+    }
+    if (val) memcpy(val, b + 8, 4);
+    return 0;
+}
+
+static int ufs_get_boot_lun(int *out, char *errbuf, size_t errlen) {
+    int fd = ufs_open_sg(errbuf, errlen);
+    if (fd < 0) return -1;
+    uint32_t v = 0;
+    int rc = ufs_query_attr(fd, UFS_QUERY_OP_READ_ATTR, UFS_ATTR_IDN_BOOT_LU_EN, &v, errbuf, errlen);
     close(fd);
-    if (created_tmp) unlink("/tmp/.psyche_sde_gpt");
+    if (rc == 0) *out = (int)v;
+    return rc;
+}
+
+static int ufs_set_boot_lun(int want, char *errbuf, size_t errlen) {
+    int fd = ufs_open_sg(errbuf, errlen);
+    if (fd < 0) return -1;
+    uint32_t cur = 0, nv = (uint32_t)want, after = 0;
+    int rc = ufs_query_attr(fd, UFS_QUERY_OP_READ_ATTR, UFS_ATTR_IDN_BOOT_LU_EN, &cur, errbuf, errlen);
+    if (rc == 0 && cur != nv) {
+        rc = ufs_query_attr(fd, UFS_QUERY_OP_WRITE_ATTR, UFS_ATTR_IDN_BOOT_LU_EN, &nv, errbuf, errlen);
+        if (rc == 0)
+            rc = ufs_query_attr(fd, UFS_QUERY_OP_READ_ATTR, UFS_ATTR_IDN_BOOT_LU_EN, &after, errbuf, errlen);
+        if (rc == 0 && after != nv) {
+            snprintf(errbuf, errlen, "UFS: bBootLunEn verify failed (read back %u, want %u)", after, nv);
+            rc = -1;
+        }
+        if (rc == 0) printf("UFS bBootLunEn %u -> %u OK\n", cur, nv);
+    }
+    close(fd);
+    return rc;
+}
+
+static int gpt_slot_op(char target_slot, int dry_run, char *errbuf, size_t errlen) {
+    int created[4] = {0, 0, 0, 0};
+    char path4[64] = {0}, path0[64] = {0}, path1[64] = {0}, path2[64] = {0};
+    int fds[4] = {-1, -1, -1, -1};
+    struct gpt_snap snaps[4];
+    memset(snaps, 0, sizeof(snaps));
+    const char *tmps[4] = {"/tmp/.psyche_sde_gpt", "/tmp/.psyche_sda_gpt", "/tmp/.psyche_sdb_gpt", "/tmp/.psyche_sdc_gpt"};
+    const char *oerr[4] = {"open LUN4(sde) failed", "open LUN0(sda) failed", "open LUN1(sdb) failed", "open LUN2(sdc) failed"};
+    char cur4 = 0;
+    int rc = -1;
+    errbuf[0] = 0;
+
+    int oflags = dry_run ? O_RDONLY : O_RDWR;
+    fds[0] = open_sde(oflags, &created[0], path4, sizeof(path4));
+    fds[1] = open_sda(oflags, &created[1], path0, sizeof(path0));
+    fds[2] = open_lun_sd(1, oflags, &created[2], path1, sizeof(path1));
+    fds[3] = open_lun_sd(2, oflags, &created[3], path2, sizeof(path2));
+    for (int i = 0; i < 4; i++) {
+        if (fds[i] < 0) {
+            snprintf(errbuf, errlen, "%s: %s", oerr[i], strerror(errno));
+            goto out;
+        }
+    }
+
+    if (dry_run) {
+        rc = gpt_switch_on_dev(fds[0], "LUN4(sde)", path4, target_slot, 1, 1, errbuf, errlen, &cur4);
+        if (rc == 0)
+            rc = gpt_lun0_switch(fds[1], "LUN0(sda) vbmeta_system", path0, cur4, target_slot, 0, 1, errbuf, errlen);
+        if (rc == 0)
+            rc = gpt_bootlun_switch(fds[2], "LUN1(sdb) xbl_a", path1, 'a', cur4, target_slot, 0, 1, errbuf, errlen);
+        if (rc == 0)
+            rc = gpt_bootlun_switch(fds[3], "LUN2(sdc) xbl_b", path2, 'b', cur4, target_slot, 0, 1, errbuf, errlen);
+        if (rc == 0) {
+            int bl = 0;
+            rc = ufs_get_boot_lun(&bl, errbuf, errlen);
+            if (rc == 0) {
+                char sel = (bl == 1) ? 'a' : (bl == 2) ? 'b' : '?';
+                printf("UFS bBootLunEn = %d (boot LUN %s = slot %c) %s\n",
+                       bl, bl == 1 ? "A/LUN1" : bl == 2 ? "B/LUN2" : "?",
+                       sel, sel == cur4 ? "(consistent with LUN4)" : "(MISMATCH with LUN4!)");
+                if (bl != 1 && bl != 2) {
+                    snprintf(errbuf, errlen, "UFS bBootLunEn has invalid value %d", bl);
+                    rc = -1;
+                } else if (sel != cur4) {
+                    snprintf(errbuf, errlen,
+                             "UFS bBootLunEn=%d selects boot LUN %c but LUN4 slot metadata says %c; run --set-slot %c to repair",
+                             bl, sel, cur4, cur4);
+                    rc = -1;
+                }
+            }
+        }
+        if (rc == 0) rc = gpt_direct_verify(path4, "LUN4(sde) O_DIRECT", errbuf, errlen);
+        if (rc == 0) rc = gpt_direct_verify(path0, "LUN0(sda) O_DIRECT", errbuf, errlen);
+        if (rc == 0) rc = gpt_direct_verify(path1, "LUN1(sdb) O_DIRECT", errbuf, errlen);
+        if (rc == 0) rc = gpt_direct_verify(path2, "LUN2(sdc) O_DIRECT", errbuf, errlen);
+        goto out;
+    }
+
+    /* 1) Pre-validate all four GPTs read-only before writing anything */
+    rc = gpt_switch_on_dev(fds[0], "LUN4(sde)", path4, target_slot, 1, 0, errbuf, errlen, &cur4);
+    if (rc != 0) goto out;
+    rc = gpt_lun0_switch(fds[1], "LUN0(sda) vbmeta_system", path0, cur4, target_slot, 0, 0, errbuf, errlen);
+    if (rc != 0) goto out;
+    rc = gpt_bootlun_switch(fds[2], "LUN1(sdb) xbl_a", path1, 'a', cur4, target_slot, 0, 0, errbuf, errlen);
+    if (rc != 0) goto out;
+    rc = gpt_bootlun_switch(fds[3], "LUN2(sdc) xbl_b", path2, 'b', cur4, target_slot, 0, 0, errbuf, errlen);
+    if (rc != 0) goto out;
+    {
+        int bl = 0;
+        rc = ufs_get_boot_lun(&bl, errbuf, errlen);
+        if (rc != 0) goto out;
+        if (bl != 1 && bl != 2) {
+            snprintf(errbuf, errlen, "UFS bBootLunEn has invalid value %d; refusing to write", bl);
+            rc = -1;
+            goto out;
+        }
+        rc = 0;
+    }
+
+    /* 2) Snapshot every GPT that may be modified, so a late failure can roll back */
+    for (int i = 0; i < 4; i++) {
+        if (gpt_snap_take(fds[i], "snapshot", &snaps[i], errbuf, errlen) != 0) {
+            rc = -1;
+            goto out;
+        }
+    }
+
+    /* 3) Write: LUN4 metadata, LUN0 vbmeta_system metadata, then the XBL boot LUN
+     *    selector markers on LUN1/LUN2 last (they are the pointer XBL follows). */
+    rc = gpt_switch_on_dev(fds[0], "LUN4(sde)", path4, target_slot, 0, 0, errbuf, errlen, &cur4);
+    if (rc == 0)
+        rc = gpt_lun0_switch(fds[1], "LUN0(sda) vbmeta_system", path0, cur4, target_slot, 1, 0, errbuf, errlen);
+    if (rc == 0)
+        rc = gpt_bootlun_switch(fds[2], "LUN1(sdb) xbl_a", path1, 'a', cur4, target_slot, 1, 0, errbuf, errlen);
+    if (rc == 0)
+        rc = gpt_bootlun_switch(fds[3], "LUN2(sdc) xbl_b", path2, 'b', cur4, target_slot, 1, 0, errbuf, errlen);
+    /* 4) Finally flip the UFS boot LUN selector (bBootLunEn 1<->2); on failure
+     *    roll back every GPT snapshot so flash stays consistent. */
+    if (rc == 0) {
+        int want = (target_slot == 'a') ? 1 : 2;
+        rc = ufs_set_boot_lun(want, errbuf, errlen);
+    }
+    if (rc != 0) {
+        int rbok = 1;
+        for (int i = 3; i >= 0; i--) {
+            if (gpt_snap_restore(fds[i], &snaps[i]) != 0) rbok = 0;
+        }
+        char tmp[200];
+        snprintf(tmp, sizeof(tmp), "%s; rollback %s", errbuf, rbok ? "OK" : "FAILED");
+        snprintf(errbuf, errlen, "%s", tmp);
+    }
+out:
+    for (int i = 0; i < 4; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+        if (created[i]) unlink(tmps[i]);
+        gpt_snap_free(&snaps[i]);
+    }
     if (rc == 0 && !dry_run) sync();
     return rc;
 }
