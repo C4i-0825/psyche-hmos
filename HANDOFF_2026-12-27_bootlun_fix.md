@@ -73,10 +73,20 @@ boot LUN 一起切到与目标槽一致（A↔1, B↔2），否则 FindBootableS
 - `release-stage3/hmos-stage3-dualboot.img` md5 `5b303f8dc436e95573d9f2ba8a82f49a`
   (header v3, kernel 55506960, ramdisk 1005872, 共 56520704 字节)
 
+## 最终刷机与闭环验证（2026-12-27 14:25）
+- 用户进 fastboot 后：`fastboot flash boot_b hmos-stage3-dualboot.img` OK
+  （Sending 55196 KB），`fastboot set_active b` OK → `getvar current-slot: b` → `reboot`。
+- 槽 B 启动进入板载双系统菜单（用户可见"1 鸿蒙 / 2 安卓 / 3 Fastboot"）；
+  用户手动选择 **2. Android (Slot A)** → 菜单内 `gpt_slot_op('a')` 成功
+  （写 4 个 GPT + UFS bBootLunEn 2→1）→ 自动重启 → **槽 A 原版安卓正常开机**
+  （28.5s 出现 VID_2717&PID_FF40 MTP）。至此"槽 B 最终镜像板载菜单 → Android → 槽 A 安卓"
+  端到端闭环已验证通过。
+- 当前手机状态：槽 A 安卓运行中；`boot_b` 已是最终版镜像（md5 5b303f8d…），
+  切到槽 B（fastboot set_active b 或鸿蒙内 --set-slot b）即可再次进入槽 B 菜单/鸿蒙。
+
 ## 待做
-- 把新版 `hmos-stage3-dualboot.img` 刷入 `boot_b`（当前槽 A 安卓运行中，需用户进 fastboot），
-  之后槽 B 的板载菜单才带 UFS boot LUN 修正。
-- 刷完后可再走一遍：槽 B 开机确认菜单/鸿蒙 → 菜单/CLI 切 Android → 安卓开机。
+- （可选）再确认一次槽 B 最终镜像选中"1. HarmonyOS NEXT"或 5 秒倒计时自动进鸿蒙；
+  内核/ramdisk 与前次已验证版本一致，仅 bootmenu 变更，风险低。
 
 ## 排查技巧备忘
 - fastboot 设备在 `VID_18D1&PID_D00D`；安卓 `VID_2717&PID_FF40`(MTP)；鸿蒙 `VID_12D1&PID_5000`(COM8)。
