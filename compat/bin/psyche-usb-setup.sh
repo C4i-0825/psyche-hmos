@@ -47,53 +47,47 @@ $B chown -R 2000:2000 /dev/usb-ffs/hdc 2>/dev/null || true
 $B chmod 0777 /dev/usb-ffs /dev/usb-ffs/hdc 2>/dev/null || true
 $B chmod 0666 /dev/usb-ffs/hdc/ep0 2>/dev/null || true
 
-# 2) Create MTP & ACM functions
+# 2) Create MTP, ACM, AOA (accessory), and NCM functions (for wired HiCar + Windows COM/MTP)
 $B mkdir -p "$G/functions/mtp.gs0" 2>>"$LOG" || true
 $B mkdir -p "$G/functions/acm.gs0" 2>>"$LOG" || true
+$B mkdir -p "$G/functions/accessory.gs0" 2>>"$LOG" || true
+$B mkdir -p "$G/functions/ncm.gs0" 2>>"$LOG" || true
 
-# 3) Enable USB + TCP mode on hdcd so hdcd opens /dev/usb-ffs/hdc/ep0
+# Create /dev/usb_accessory node if missing and set permissions (needed by usb_device_interface_service)
+if [ ! -e /dev/usb_accessory ] && [ -r /sys/class/misc/usb_accessory/dev ]; then
+  adev="$($B cat /sys/class/misc/usb_accessory/dev 2>/dev/null)"
+  [ -n "$adev" ] && $B mknod /dev/usb_accessory c "${adev%:*}" "${adev#*:}" 2>/dev/null || true
+fi
+[ -e /dev/usb_accessory ] && $B chmod 0666 /dev/usb_accessory 2>/dev/null || true
+
+# 3) Keep TCP HDC available, disable USB HDC by default so wired HiCar does not block on "USB debugging enabled"
 $P set persist.hdc.port 5555 2>/dev/null || true
-$P set persist.hdc.mode all 2>/dev/null || true
+$P set persist.hdc.mode tcp 2>/dev/null || true
 $P set persist.hdc.mode.tcp enable 2>/dev/null || true
-$P set persist.hdc.mode.usb enable 2>/dev/null || true
+$P set persist.hdc.mode.usb disable 2>/dev/null || true
 $P set persist.hdc.control true 2>/dev/null || true
 $P set persist.hdc.control.shell true 2>/dev/null || true
 $P set persist.hdc.control.file true 2>/dev/null || true
 $P set persist.hdc.control.fport true 2>/dev/null || true
-$P set psyche.debug.start.hdcd false 2>/dev/null || true
-$B usleep 200000
-$P set psyche.debug.start.hdcd true 2>/dev/null || true
-
-# Wait up to 15s for hdcd to initialize FunctionFS EP0 (ep1 appears or sys.usb.ffs.ready=1)
+$P set persist.sys.usb.config none 2>/dev/null || true
 FFS_READY=0
-i=0
-while [ "$i" -lt 30 ]; do
-  r1="$($P get sys.usb.ffs.ready 2>/dev/null)"
-  r2="$($P get sys.usb.ffs.ready.hdc 2>/dev/null)"
-  if [ -e /dev/usb-ffs/hdc/ep1 ] || [ "$r1" = "1" ] || [ "$r2" = "1" ]; then
-    FFS_READY=1
-    break
-  fi
-  i=$((i+1))
-  $B usleep 500000
-done
-log "FFS_READY=$FFS_READY (ep=$(ls /dev/usb-ffs/hdc/ 2>&1 | $B tr '\n' ' '))"
+log "USB HDC disabled by default for HiCar compatibility (TCP HDC + COM8 ACM remain active)"
 
 # 4) Reconfigure gadget g1 cleanly as IAD Composite Device (Huawei VID 0x12d1)
 echo "" > "$G/UDC" 2>>"$LOG" || true
 $B usleep 250000
 
 echo 0x12d1 > "$G/idVendor" 2>/dev/null || true
-echo 0x5000 > "$G/idProduct" 2>/dev/null || true
+echo 0x107e > "$G/idProduct" 2>/dev/null || true
 echo 0x0200 > "$G/bcdUSB" 2>/dev/null || true
 echo 0xEF > "$G/bDeviceClass" 2>/dev/null || true
 echo 0x02 > "$G/bDeviceSubClass" 2>/dev/null || true
 echo 0x01 > "$G/bDeviceProtocol" 2>/dev/null || true
 
 echo "7467981d" > "$G/strings/0x409/serialnumber" 2>/dev/null || true
-echo "Xiaomi" > "$G/strings/0x409/manufacturer" 2>/dev/null || true
-echo "Xiaomi 12X HarmonyOS" > "$G/strings/0x409/product" 2>/dev/null || true
-echo "hdc_mtp_acm" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null || true
+echo "HUAWEI" > "$G/strings/0x409/manufacturer" 2>/dev/null || true
+echo "CMM-AL00" > "$G/strings/0x409/product" 2>/dev/null || true
+echo "mtp" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null || true
 echo 500 > "$G/configs/c.1/MaxPower" 2>/dev/null || true
 
 # Enable Windows OS descriptors for automatic MTP/WinUSB detection
@@ -167,6 +161,21 @@ if [ ! -e /dev/mtp_usb ] && [ -r /sys/class/misc/mtp_usb/dev ]; then
   [ -n "$mdev" ] && $B mknod /dev/mtp_usb c "${mdev%:*}" "${mdev#*:}" 2>/dev/null || true
 fi
 [ -e /dev/mtp_usb ] && $B chmod 0666 /dev/mtp_usb 2>/dev/null || true
+
+# Publish USB controller/config/state params for usb_service + UsbDeviceImpl
+# Note: persist.sys.usb.config MUST be "none" (in UsbDeviceImpl::configMap) so
+# UsbdFunction::currentFuncs_ initializes to USB_FUNCTION_NONE instead of USB_FUNCTION_HDC!
+$P set sys.usb.controller "$UDC" 2>/dev/null || true
+$P set sys.usb.config none 2>/dev/null || true
+$P set sys.usb.state none 2>/dev/null || true
+
+# Start USB HDI publisher (usb_device_interface_service + usb_port_interface_service + AOA uevent listener)
+if [ -x /compat/bin/psyche_usb_hdi_publisher ]; then
+  $B pkill -9 -f psyche_usb_hdi_publisher 2>/dev/null || true
+  /compat/bin/psyche_usb_hdi_publisher > /data/log/psyche_usb_hdi.log 2>&1 </dev/null &
+  log "Started psyche_usb_hdi_publisher (pid=$!)"
+fi
+
 log "Done. UDC=$(cat "$G/UDC" 2>/dev/null)"
 
 # Start USB rebind watchdog: on USB unplug the OS clears gadget UDC, so this

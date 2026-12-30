@@ -26,9 +26,9 @@
 | --- | --- | --- |
 | **双系统引导与开机动画** | ✅ 可用 | 零依赖 DRM/KMS 1080×2400 图形化双系统选择菜单（`tools/psyche_bootmenu.c`，音量键/电源键选择，安全切换 UFS `sde` GPT 槽位）；开机最早期自动播放官方鸿蒙开机动画，播完后通过 `SIGSTOP` 定格在最终 Logo 帧直至完全进桌面 |
 | **桌面与图形渲染** | ✅ 可用 | 1080×2400 `com.ohos.sceneboard`，Mesa Turnip A650 + Zink（Vulkan/GLESv2），440dpi 挖孔适配，关于本机硬件信息正确显示 |
-| **完整三合一 USB** | ✅ 可用 | 3 合 1 复合 USB Gadget（`VID_12D1&PID_5000`）：MTP 文件传输 + USB HDC（`ffs.hdc`）+ CDC-ACM 串口终端，支持拔插自动恢复（`compat/bin/psyche-usb-setup.sh`） |
+| **完整 USB 与动态模式切换** | ✅ 可用 | 默认标准华为 `0x12d1:0x107e`（MTP + CDC-ACM 串口，无调试标志干扰），支持拔插自动恢复与动态 ConfigFS 切换（`none` / `mtp` / `hdc` / `aoa` / `ncm` / `ncm_hdc`，`compat/bin/psyche-usb-setup.sh` + `compat/bin/psyche-usb-rebind.sh`） |
 | **Wi-Fi 与网络** | ✅ 可用 | QCA6390 `wlan0`、`psyche_qrtr_ns`、`wifi_host` + `wpa_host` + `wifi_manager_service`，DHCP/DNS 与完整 `netmanager` 网络栈 |
-| **蓝牙与华为 HiCar** | ✅ 可用 | QCA6390 蓝牙 5.2（`SA:1130`）+ 华为 HiCar 无线横屏投屏（画面、音频、触控全通） |
+| **蓝牙与华为 HiCar（无线 + 有线）** | ✅ 可用 | QCA6390 蓝牙 5.2（`SA:1130`）+ 华为 HiCar **无线与有线 USB 投屏全通**：内核 `f_accessory.c` 补丁支持华为私有 `wIndex=160 (0xA0)` 扩展数据、`AOA_GET_EXTRA_DATA (0xC0)` ioctl 与 `ACCESSORY=SEND` uevent（`kernel/patches/apply_hicar_aoa_extra_419.py`）；`tools/usb/psyche_usb_hdi_publisher.cpp` 接入 `libusb_pnp_manager.z.so` 并发布原生 USB Device/Port HDI；自动切换 `ncm` 模式、重命名 `ncm0` 并配置 `192.168.43.1/24` + `udhcpd`，实测 OpenHC 有线直连投屏成功 |
 | **后置相机与二维码扫码** | ✅ 可用 | 零拷贝只读 bionic chroot 挂载原厂 `vendor_a`/`system_a`，直调高通 `camera.qcom.so` CamX HAL3 + `gralloc1`（IMX766 + BU24618 OIS + CAMERA_ICP + CVP）输出实拍帧至共享内存（`tools/camera/psyche_camx_daemon.c`），桥接自研 HarmonyOS Camera HDI V1.0（`tools/camera/psyche_camera_hdi_publisher.cpp`）与原生权限 `SA:3008`；双流并行推送（`stream 1` 转码 1080p `RGBA_8888` 供 `render_service` 预览，`stream 2` 保持原生 NV21 供扫码解码），**扫一扫 / HiCar 扫码 1080p 实时预览与二维码识别全通** |
 | **室外真 GPS + 室内 Wi-Fi 定位** | ✅ 可用 | 外挂 SDX55M 5G 基带（`tools/psyche_sdx55_boot.c` 修复 Sahara 竞态）+ `QMI_LOC 0x00A7` XTRA3 星历自动更新（`compat/bin/psyche-xtra-refresh.sh`），室外真实 NMEA `$GxGGA` 定位（精度 ~5.5m，最高 12 颗星）；室内自动无缝切换 Wi-Fi 扫描 + 自学习 AP 库定位（`tools/psyche_vendor_gnss_qmi.c`），高德地图室外/室内蓝点均实测可用 |
 | **8 路硬件导航传感器** | ✅ 可用 | SM8250 SLPI + 隔离 `sscrpcd sensorspd` + QRTR Service 400（`sns_client`）→ HarmonyOS Sensor HDI v3.1（`tools/sensors/`，`SA:3601` + `SA:3602`）：`lsm6dso` 加速度计/陀螺仪、`ak0991x` 磁力计、方向、重力、9 轴旋转矢量、游戏旋转矢量、地磁旋转矢量，高德导航实时朝向箭头精准跟随 |
@@ -42,6 +42,8 @@
 - `compat/etc/`：`psyche-init.cfg`、`i18n_service_run.json`、`rtc_offset_ms` 等系统服务配置
 - `tools/camera/`：CamX HAL3 守护进程、属性/日志 shim 与 HarmonyOS Camera HDI V1.0 服务源码及构建脚本
 - `tools/sensors/`：SM8250 SLPI 8 路硬件传感器后端与 Sensor HDI v3.1 源码及构建脚本
+- `tools/usb/`：HarmonyOS USB Device/Port HDI 发布器（`psyche_usb_hdi_publisher.cpp`）及有线 HiCar 内核构建脚本
+- `kernel/patches/`：Linux 4.19 鸿蒙 IPC 补丁与华为有线 HiCar `f_accessory` 扩展数据补丁（`apply_hicar_aoa_extra_419.py`）
 - `tools/`：双系统引导菜单、SDX55M 基带引导、GNSS/室内定位、马达 VDI、UserIAM HDI 等工具源码
 
 ## 后续可继续完善
